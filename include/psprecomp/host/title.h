@@ -110,7 +110,8 @@ typedef struct {
     const char *sha1;               /* lowercase hex */
     const char *image;              /* file name, beside module.elf */
     uint32_t base, size;            /* where it lives, and how far it reaches */
-    void (*register_code)(void);    /* psp_recomp_register_module_<n>, called at boot */
+    void (*register_code)(void);    /* psp_recomp_register_module_<n>, called at boot;
+                                     * NULL for code the title loads itself (load_code) */
 } psp_title_module;
 
 typedef struct {
@@ -153,6 +154,11 @@ typedef struct {
     /* The modules the game loads at run time; none for most. */
     const psp_title_module *modules;
     unsigned module_count;
+    /* Registers a module's code as the game loads it, for one whose
+     * register_code is NULL: modules that are never loaded together can then
+     * share a base. What they share is forgotten first
+     * (psp_unregister_range). Nonzero fails the load. */
+    int (*load_code)(const psp_title_module *m);
 } psp_title;
 
 extern const psp_title psp_title_info;

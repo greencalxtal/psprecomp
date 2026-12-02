@@ -5,6 +5,7 @@
 #include "psprecomp/host/title.h"
 #include "psprecomp/hle.h"
 #include "psprecomp/modules.h"
+#include "psprecomp/dispatch.h"
 #include "psprecomp/mem.h"
 #include "crypto/sha1.h"
 
@@ -75,6 +76,14 @@ static int load(const uint8_t *file, size_t len, psp_module_image *out) {
         return (int)SCE_ERROR_KERNEL_ILLEGAL_OBJECT_FORMAT;
     }
 
+    if (!k->register_code) {
+        psp_unregister_range(k->base, k->base + k->size);
+        if (!psp_title_info.load_code || psp_title_info.load_code(k) != 0) {
+            fprintf(stderr, "psprecomp: no code for the module %s\n", k->image);
+            psp_blob_free(&b);
+            return (int)SCE_ERROR_KERNEL_UNKNOWN_MODULE_FILE;
+        }
+    }
     psp_module_write(&b, &e);
     const int rc = psp_module_describe(&b, &e, &li, out);
     psp_blob_free(&b);
@@ -106,6 +115,7 @@ int psp_host_modules_start(const char *module_path) {
      * A jump into a module not loaded runs its code on zeroed memory where
      * the console would fault -- only a game already lost would see it. */
     for (unsigned i = 0; i < psp_title_info.module_count; i++) {
+        if (!psp_title_info.modules[i].register_code) continue;   /* load_code's */
         int seen = 0;
         for (unsigned j = 0; j < i; j++)
             seen |= psp_title_info.modules[j].register_code == psp_title_info.modules[i].register_code;

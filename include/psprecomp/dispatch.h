@@ -77,6 +77,9 @@ uint64_t      psp_dispatch_fingerprint(void);
  * function it defines, from a single init routine. */
 void psp_register(uint32_t addr, psp_fn_t fn);
 void psp_register_label(uint32_t addr, psp_fn_t fn);
+/* Forget every function, label and resume table with an address in [lo, hi):
+ * for code that shares its place with other code, before the next registers. */
+void psp_unregister_range(uint32_t lo, uint32_t hi);
 void psp_dispatch_set_budget(uint64_t calls, void (*on_exceeded)(void));
 uint64_t psp_dispatch_calls(void);
 

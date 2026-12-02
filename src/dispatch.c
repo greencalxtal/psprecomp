@@ -28,6 +28,8 @@ static psp_miss_ctx_fn_t g_miss_ctx;
 void psp_set_miss_context(psp_miss_ctx_fn_t fn) { g_miss_ctx = fn; }
 void psp_miss_context(void) { if (g_miss_ctx) g_miss_ctx(); }
 
+static void resume_unregister(uint32_t lo, uint32_t hi);
+
 /* Knuth's multiplicative hash constant, 2^32 divided by the golden ratio. */
 static const uint32_t KNUTH = 2654435761u;
 
@@ -84,6 +86,25 @@ void psp_register_label(uint32_t addr, psp_fn_t fn) {
     s->fn = fn;
     s->used = 1;
     g_count++;
+}
+
+void psp_unregister_range(uint32_t lo, uint32_t hi) {
+    slot *old = g_table;
+    const uint32_t cap = g_cap;
+    if (old) {
+        /* Rebuilt rather than punched: an open-addressed table cannot lose an
+         * entry without breaking the probe chains that cross it. */
+        g_table = (slot *)calloc(cap, sizeof *g_table);
+        if (!g_table) { g_table = old; return; }
+        g_count = 0;
+        for (uint32_t i = 0; i < cap; i++) {
+            if (!old[i].used || (old[i].addr >= lo && old[i].addr < hi)) continue;
+            *find_slot(old[i].addr) = old[i];
+            g_count++;
+        }
+        free(old);
+    }
+    resume_unregister(lo, hi);
 }
 
 psp_fn_t psp_lookup(uint32_t addr) {
@@ -426,6 +447,16 @@ void psp_resume_register(const psp_resume_site *sites, int count) {
 }
 
 static void resume_reset(void) { g_nresume_tables = 0; }
+
+/* A module's table is all its own, so its first site says where it lives. */
+static void resume_unregister(uint32_t lo, uint32_t hi) {
+    int n = 0;
+    for (int i = 0; i < g_nresume_tables; i++) {
+        const int gone = g_resume[i].count && g_resume[i].sites[0].site >= lo && g_resume[i].sites[0].site < hi;
+        if (!gone) g_resume[n++] = g_resume[i];
+    }
+    g_nresume_tables = n;
+}
 
 int psp_resume_count(void) {
     int n = 0;
