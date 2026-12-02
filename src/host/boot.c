@@ -1301,7 +1301,8 @@ int main(int argc, char **argv) {
     if (psp_load_module(&m.blob, &m.elf, &m.load) != 0) { fprintf(stderr, "cannot load module\n"); return 1; }
     printf("  [1] load      0x%08X + %u bytes, %d relocations\n",
            m.load.lo, m.load.hi - m.load.lo, m.load.nrelocs);
-    reached_init(m.load.lo, m.load.hi);
+    const char *reach_hi = getenv("PSPRECOMP_REACHED_HI");
+    reached_init(m.load.lo, reach_hi ? (uint32_t)strtoul(reach_hi, NULL, 0) : m.load.hi);
     watch_memory();
 
     if (start_runtime(&args, &settings, &m) != 0) return 1;
