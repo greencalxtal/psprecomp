@@ -970,6 +970,20 @@ static void hle_RtcGetCurrentClock(void) {
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
+/* Local time: the PSP adds the time zone and summer time from its settings.
+ * Here the console is taken to be set to UTC, so both are a copy and runs do
+ * not depend on the machine. Not measured on a PSP. */
+static void hle_RtcGetCurrentClockLocalTime(void) {
+    const rtc_date d = rtc_date_of(rtc_now());
+    if (psp_arg(0)) rtc_write_date(psp_arg(0), &d);
+    psp_ret(SCE_KERNEL_ERROR_OK);
+}
+static void hle_RtcConvertUtcToLocalTime(void) {
+    const uint64_t t = psp_read64(psp_arg(0));
+    if (psp_arg(1)) psp_write64(psp_arg(1), t);
+    psp_ret(SCE_KERNEL_ERROR_OK);
+}
+
 /* Step 135: 1900 0, 2000 1, 2004 1, 2023 0. */
 static void hle_RtcIsLeapYear(void) { psp_ret((uint32_t)rtc_leap((int32_t)psp_arg(0))); }
 
@@ -1036,6 +1050,24 @@ static void hle_RtcGetTime_t(void) {
     const uint64_t t = rtc_tick_of(&d);
     const uint64_t epoch = (uint64_t)RTC_DAYS_TO_1970 * RTC_US_PER_DAY;
     if (psp_arg(1)) psp_write32(psp_arg(1), (uint32_t)((t - epoch) / 1000000u));
+    psp_ret(SCE_KERNEL_ERROR_OK);
+}
+
+/* The 64-bit forms by their names: seconds since 1970, and an MS-DOS packed
+ * date. Neither is measured; out-of-range DOS years are clamped. */
+static void hle_RtcGetTime64_t(void) {
+    const rtc_date d = rtc_read_date(psp_arg(0));
+    const int64_t us = (int64_t)(rtc_tick_of(&d) - (uint64_t)RTC_DAYS_TO_1970 * RTC_US_PER_DAY);
+    if (psp_arg(1)) psp_write64(psp_arg(1), (uint64_t)floor_div(us, 1000000));
+    psp_ret(SCE_KERNEL_ERROR_OK);
+}
+static void hle_RtcGetDosTime(void) {
+    const rtc_date d = rtc_read_date(psp_arg(0));
+    int64_t y = d.year - 1980;
+    y = y < 0 ? 0 : y > 127 ? 127 : y;
+    const uint32_t v = (uint32_t)(y << 25 | (d.month & 15) << 21 | (d.day & 31) << 16 |
+                                  (d.hour & 31) << 11 | (d.minute & 63) << 5 | (d.second / 2 & 31));
+    if (psp_arg(1)) psp_write32(psp_arg(1), v);
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
@@ -1599,6 +1631,10 @@ void psp_misc_register(void) {
     psp_hle_register(0xC41C2853, "sceRtc", "sceRtcGetTickResolution",      hle_RtcGetTickResolution);
     psp_hle_register(0x011F03C1, "sceRtc", "sceRtcGetAccumulativeTime",    hle_RtcGetAccumulativeTime);
     psp_hle_register(0x4CFA57B0, "sceRtc", "sceRtcGetCurrentClock",        hle_RtcGetCurrentClock);
+    psp_hle_register(0xE7C27D1B, "sceRtc", "sceRtcGetCurrentClockLocalTime", hle_RtcGetCurrentClockLocalTime);
+    psp_hle_register(0x34885E0D, "sceRtc", "sceRtcConvertUtcToLocalTime",  hle_RtcConvertUtcToLocalTime);
+    psp_hle_register(0xE1C93E47, "sceRtc", "sceRtcGetTime64_t",            hle_RtcGetTime64_t);
+    psp_hle_register(0x36075567, "sceRtc", "sceRtcGetDosTime",             hle_RtcGetDosTime);
     psp_hle_register(0x42307A17, "sceRtc", "sceRtcIsLeapYear",             hle_RtcIsLeapYear);
     psp_hle_register(0x05EF322C, "sceRtc", "sceRtcGetDaysInMonth",         hle_RtcGetDaysInMonth);
     psp_hle_register(0x57726BC1, "sceRtc", "sceRtcGetDayOfWeek",           hle_RtcGetDayOfWeek);
