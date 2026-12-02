@@ -274,6 +274,10 @@ int psp_sched_drain(int timeout_s);
 /* Every live thread and what it waits on. */
 void psp_sched_dump_threads(FILE *out);
 
+/* Whether the thread holding the token is still asleep (a lost wake-up);
+ * `kick` wakes it again. 1 asleep, 0 awake, -1 no holder. */
+int  psp_sched_lost_wake(int kick);
+
 /* Introspection, for the boot report. */
 int      psp_sched_live(void);
 uint32_t psp_sched_current(void);

@@ -125,6 +125,71 @@ void psp_os_sleep_until_ns(uint64_t deadline_ns) {
 }
 #endif
 
+#if defined(__vita__)
+
+/* PS Vita: the kernel's light mutex and condition variable, not pthread's.
+ *
+ * Measured on a PCH-1004, firmware 3.65 (2026-12-02): with vitasdk's
+ * libpthread the scheduler stopped for good after 27 to 261 frames, the thread
+ * holding the token still asleep in psp_os_cond_wait. A second broadcast woke
+ * it and the run went on, so the first one had been lost. */
+#include <psp2/kernel/threadmgr/thread.h>
+#include <stdio.h>
+
+static void vita_check(const char *what, int rc) {
+    static int told;
+    if (rc < 0 && told++ < 8) fprintf(stderr, "psprecomp: %s: %08X\n", what, (unsigned)rc);
+}
+
+static void vita_mutex_make(psp_os_mutex *m) {
+    int zero = 0;
+    if (__atomic_compare_exchange_n(&m->ready, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        vita_check("sceKernelCreateLwMutex", sceKernelCreateLwMutex(&m->work, "psp_os_mutex", 0, 0, NULL));
+        __atomic_store_n(&m->ready, 2, __ATOMIC_RELEASE);
+    }
+    while (__atomic_load_n(&m->ready, __ATOMIC_ACQUIRE) != 2) sceKernelDelayThread(100);
+}
+
+void psp_os_lock(psp_os_mutex *m) {
+    if (__atomic_load_n(&m->ready, __ATOMIC_ACQUIRE) != 2) vita_mutex_make(m);
+    vita_check("sceKernelLockLwMutex", sceKernelLockLwMutex(&m->work, 1, NULL));
+}
+
+void psp_os_unlock(psp_os_mutex *m) {
+    vita_check("sceKernelUnlockLwMutex", sceKernelUnlockLwMutex(&m->work, 1));
+}
+
+/* Made by its first waiter, which holds the mutex; so does every broadcaster,
+ * and one that finds nothing made has nobody to wake. */
+static void vita_cond_wait(psp_os_cond *c, psp_os_mutex *m, unsigned int *timeout_us) {
+    if (!c->ready) {
+        vita_check("sceKernelCreateLwCond", sceKernelCreateLwCond(&c->work, "psp_os_cond", 0, &m->work, NULL));
+        c->ready = 1;
+    }
+    const int rc = sceKernelWaitLwCond(&c->work, timeout_us);
+    if (!timeout_us) vita_check("sceKernelWaitLwCond", rc);
+}
+
+void psp_os_cond_wait(psp_os_cond *c, psp_os_mutex *m) { vita_cond_wait(c, m, NULL); }
+
+int psp_os_cond_wait_until(psp_os_cond *c, psp_os_mutex *m, uint64_t deadline_ns) {
+    const uint64_t now = psp_os_mono_ns();
+    if (now >= deadline_ns) return 1;
+    /* A wait too long for the kernel's 32 bits ends early; the caller loops. */
+    const uint64_t us = (deadline_ns - now + 999u) / 1000u;
+    unsigned int left = us > 0xFFFFFFFEull ? 0xFFFFFFFEu : (unsigned int)us;
+    vita_cond_wait(c, m, &left);
+    return psp_os_mono_ns() >= deadline_ns;
+}
+
+void psp_os_cond_broadcast(psp_os_cond *c) {
+    if (c->ready) vita_check("sceKernelSignalLwCondAll", sceKernelSignalLwCondAll(&c->work));
+}
+
+void psp_os_cond_use_monotonic(psp_os_cond *c) { (void)c; }
+
+#else
+
 void psp_os_lock(psp_os_mutex *m)   { pthread_mutex_lock(m); }
 void psp_os_unlock(psp_os_mutex *m) { pthread_mutex_unlock(m); }
 
@@ -133,16 +198,6 @@ void psp_os_cond_wait(psp_os_cond *c, psp_os_mutex *m) {
 }
 
 int psp_os_cond_wait_until(psp_os_cond *c, psp_os_mutex *m, uint64_t deadline_ns) {
-#if defined(__vita__)
-    /* Its conditions wait on the real-time clock whatever they are told, so
-     * the deadline moves over to it: taken as it stood it was long past, and
-     * every timed wait ended at once. */
-    const uint64_t mono = psp_os_mono_ns();
-    struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    const uint64_t left = deadline_ns > mono ? deadline_ns - mono : 0;
-    deadline_ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec + left;
-#endif
     const struct timespec t = {
         (time_t)(deadline_ns / 1000000000ull),
         (long)(deadline_ns % 1000000000ull),
@@ -168,6 +223,8 @@ void psp_os_cond_use_monotonic(psp_os_cond *c) {
     pthread_cond_init(c, &attr);
     pthread_condattr_destroy(&attr);
 }
+
+#endif
 
 struct posix_thread_arg { void (*fn)(void *); void *arg; };
 

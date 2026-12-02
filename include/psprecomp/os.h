@@ -28,6 +28,10 @@
 #else
 #  include <pthread.h>
 #endif
+#if defined(__vita__)
+#  include <psp2/kernel/threadmgr/lw_cond.h>
+#  include <psp2/kernel/threadmgr/lw_mutex.h>
+#endif
 
 /* ---- thread-local storage --------------------------------------------------
  *
@@ -66,6 +70,11 @@ void psp_os_sleep_until_ns(uint64_t deadline_ns);
 #if defined(_WIN32)
 typedef SRWLOCK psp_os_mutex;
 #  define PSP_OS_MUTEX_INIT SRWLOCK_INIT
+#elif defined(__vita__)
+/* The kernel's own, made on first use: vitasdk's pthread loses condition
+ * broadcasts (see os.c). `ready`: 0 not made, 1 being made, 2 made. */
+typedef struct { int ready; SceKernelLwMutexWork work; } psp_os_mutex;
+#  define PSP_OS_MUTEX_INIT { 0 }
 #else
 typedef pthread_mutex_t psp_os_mutex;
 #  define PSP_OS_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
@@ -78,6 +87,9 @@ void psp_os_unlock(psp_os_mutex *m);
 #if defined(_WIN32)
 typedef CONDITION_VARIABLE psp_os_cond;
 #  define PSP_OS_COND_INIT CONDITION_VARIABLE_INIT
+#elif defined(__vita__)
+typedef struct { int ready; SceKernelLwCondWork work; } psp_os_cond;
+#  define PSP_OS_COND_INIT { 0 }
 #else
 typedef pthread_cond_t psp_os_cond;
 #  define PSP_OS_COND_INIT PTHREAD_COND_INITIALIZER

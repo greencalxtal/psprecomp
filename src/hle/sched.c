@@ -1391,6 +1391,17 @@ void psp_sched_dump_threads(FILE *out) {
     psp_os_unlock(&g_lock);
 }
 
+/* For a watchdog that sees no progress: whether the thread holding the token
+ * is still asleep in await_turn_locked, which is a wake-up the host lost. With
+ * `kick` it is woken again. Returns 1 asleep, 0 awake, -1 nobody holds it. */
+int psp_sched_lost_wake(int kick) {
+    psp_os_lock(&g_lock);
+    const int asleep = g_running < 0 ? -1 : g_parked[g_running] != 0;
+    if (kick && asleep > 0) psp_os_cond_broadcast(&g_turn);
+    psp_os_unlock(&g_lock);
+    return asleep;
+}
+
 int psp_sched_live(void) {
     psp_os_lock(&g_lock);
     const int live = live_locked();
