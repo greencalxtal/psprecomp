@@ -46,6 +46,20 @@ static void hle_PowerRegisterCallback(void) {
     psp_ret(psp_threadman_notify_callback(cb, 0));
 }
 
+/* The clocks are remembered and nothing else: the host's speed is its own.
+ * Starts at the 222/111 MHz a game gets; the bounds are PSPSDK's documented
+ * ones. Not measured. */
+static uint32_t g_pll_mhz = 222, g_cpu_mhz = 222, g_bus_mhz = 111;
+static void hle_PowerSetClock(void) {
+    const uint32_t pll = psp_arg(0), cpu = psp_arg(1), bus = psp_arg(2);
+    if (pll < 19 || pll > 333 || cpu < 1 || cpu > pll || bus < 1 || bus > 167) {
+        psp_ret(0x80000107u); return;
+    }
+    g_pll_mhz = pll; g_cpu_mhz = cpu; g_bus_mhz = bus;
+    psp_ret(SCE_KERNEL_ERROR_OK);
+}
+static void hle_PowerGetCpuClock(void) { psp_ret(g_cpu_mhz); }
+
 /* ---- UtilsForUser -------------------------------------------------------- */
 
 /* Cache maintenance. There is no cache to write back -- the recompiled code
@@ -1577,6 +1591,11 @@ static void misc_keep(void) {
 
 void psp_misc_register(void) {
     misc_keep();
+    PSP_STATE_KEEP(g_pll_mhz); PSP_STATE_KEEP(g_cpu_mhz); PSP_STATE_KEEP(g_bus_mhz);
+    psp_hle_register(0x737486F2, "scePower", "scePowerSetClockFrequency", hle_PowerSetClock);
+    psp_hle_register(0xFDB5BFE9, "scePower", "scePowerGetCpuClockFrequencyInt", hle_PowerGetCpuClock);
+    /* Takes the same three clocks; its name is not known. */
+    psp_hle_register_unnamed(0xEBD177D6, "scePower", hle_PowerSetClock);
     psp_hle_register(0x04B7766E, "scePower", "scePowerRegisterCallback", hle_PowerRegisterCallback);
 
     psp_interrupt_register();
