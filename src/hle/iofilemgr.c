@@ -1279,6 +1279,24 @@ static void hle_Devctl(void) {
         psp_ret(psp_threadman_notify_callback(cb, MS_CB_EVENT_INSERTED));
         return;
     }
+    /* Is the stick's file system there: one word out, 1 for yes. */
+    if (ms_device(dev, "fatms0:") && cmd == 0x02425823u) {
+        if (out && outlen >= 4 && psp_mem_ptr(out, 4)) psp_write32(out, 1);
+        psp_ret(SCE_KERNEL_ERROR_OK);
+        return;
+    }
+    /* Its space, into PSPSDK's SceDevInf, whose address is the word at `in`:
+     * total and free clusters, the most that can be had, bytes a sector and
+     * sectors a cluster. A fixed 4 GB stick with 2 GB free, so that runs do
+     * not depend on the host's disk. Not measured. */
+    if ((ms_device(dev, "ms0:") || ms_device(dev, "fatms0:")) && cmd == 0x02425818u) {
+        const uint32_t at = in && inlen >= 4 && psp_mem_ptr(in, 4) ? psp_read32(in) : 0;
+        if (!at || !psp_mem_ptr(at, 20)) { psp_ret(SCE_KERNEL_ERROR_ILLEGAL_ADDR); return; }
+        const uint32_t inf[5] = { 131072, 65536, 65536, 512, 64 };
+        for (int i = 0; i < 5; i++) psp_write32(at + 4u * (uint32_t)i, inf[i]);
+        psp_ret(SCE_KERNEL_ERROR_OK);
+        return;
+    }
     if (ms_device(dev, "mscmhc0:") && cmd == 0x02025806u) {
         if (!out || outlen < 4 || !psp_mem_ptr(out, 4)) { psp_ret(SCE_KERNEL_ERROR_ILLEGAL_ADDR); return; }
         psp_write32(out, 1);
