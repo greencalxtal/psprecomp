@@ -946,12 +946,24 @@ static int parse_replace(const char *spec, uint32_t **out) {
 
 static int cmd_emit(const char *path, const char *outdir, const char *prefix,
                     const uint32_t *replace, int nreplace, int resume,
-                    const uint32_t *base, int module_index) {
+                    const uint32_t *base, int module_index,
+                    const uint32_t *entries, int nentries) {
     psp_blob b;
     elf_info e;
     a_analysis an;
 
     if (load_and_discover(path, base, &b, &e, &an, NULL, NULL, NULL, NULL) != 0) return 1;
+
+    /* Addresses other modules enter this one at (--entries). */
+    int no_owner = 0;
+    for (int i = 0; i < nentries; i++) {
+        const uint32_t w = (entries[i] - an.base) / 4;
+        if (entries[i] < an.base || (entries[i] & 3) || w >= an.nwords || an.owner[w] == A_NO_OWNER) {
+            no_owner++;
+            fprintf(stderr, "--entries: 0x%08X is not discovered code\n", entries[i]);
+        } else if (an.split_entry && an.owner[w] != entries[i]) an.split_entry[w] = 1;
+    }
+    if (nentries) printf("entries:    %d, %d of them not discovered code\n", nentries, no_owner);
 
     psp_module_info mi;
     const char *module = "(unknown)";
@@ -1606,7 +1618,8 @@ int main(int argc, char **argv) {
          * argv[4] is not the start of the flags. */
         const char *prefix = (argc > 4 && strncmp(argv[4], "--", 2)) ? argv[4] : NULL;
         uint32_t *replace = NULL;
-        int nreplace = 0, resume = 1, module = 0;
+        uint32_t *entries = NULL;
+        int nreplace = 0, nentries = 0, resume = 1, module = 0;
         uint32_t base = 0;
         int have_base = 0;
         for (int i = prefix ? 5 : 4; i < argc; i++) {
@@ -1619,6 +1632,9 @@ int main(int argc, char **argv) {
             } else if (!strcmp(argv[i], "--module") && i + 1 < argc) {
                 module = atoi(argv[++i]);
                 if (module < 1) { fprintf(stderr, "--module: a number from 1\n"); free(replace); return 2; }
+            } else if (!strcmp(argv[i], "--entries") && i + 1 < argc && !entries) {
+                nentries = parse_replace(argv[++i], &entries);
+                if (nentries < 0) { free(replace); return 2; }
             } else if (!strcmp(argv[i], "--replace") && i + 1 < argc) {
                 uint32_t *add = NULL;
                 const int n = parse_replace(argv[++i], &add);
@@ -1637,7 +1653,8 @@ int main(int argc, char **argv) {
             }
         }
         const int rc = cmd_emit(argv[2], argv[3], prefix, replace, nreplace, resume,
-                                have_base ? &base : NULL, module);
+                                have_base ? &base : NULL, module, entries, nentries);
+        free(entries);
         free(replace);
         return rc;
     }

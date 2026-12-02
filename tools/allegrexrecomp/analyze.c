@@ -970,6 +970,19 @@ int a_discover(a_analysis *an, const uint32_t *seeds, int nseeds, int nhard) {
         const int before = nfuncs;
         nfuncs = merge_shared(an, funcs, nfuncs, &merges, an->split_entry);
         an->nmerged = before - nfuncs;
+
+        /* A direct jump or branch into the middle of another function leaves
+         * through the dispatch table, so its target needs a thunk. */
+        for (uint32_t w = 0; w < nwords; w++) {
+            if (owner[w] == A_NO_OWNER) continue;
+            const uint32_t a = an->base + w * 4;
+            a_insn in;
+            a_decode(fetch(an, a), a, &in);
+            if (!in.has_target || in.is_call || !a_in_range(an, in.target)) continue;
+            const uint32_t ti = word_index(an, in.target);
+            if (owner[ti] != A_NO_OWNER && owner[ti] != owner[w] && owner[ti] != in.target)
+                an->split_entry[ti] = 1;
+        }
     }
 
     an->funcs = funcs;
