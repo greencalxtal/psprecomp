@@ -672,7 +672,10 @@ static void write_date(uint32_t at, time_t t, int time_of_day) {
  * directory's size 0, the creation and modification dates with their time
  * of day and the access date alone at 00:00:00 (FAT keeps no access time),
  * microseconds 0, and st_private left as the caller had it. The dates are
- * the host file's: status change for creation, which Linux does not keep. */
+ * the host file's, modification standing in for creation too. The status
+ * change date, used before, moves when a file is renamed, and a PSP's creation
+ * date does not: Peace Walker records the date of each file it installs and
+ * refuses the install when a later stat disagrees. */
 static void write_fat_stat(uint32_t out, const struct stat *st) {
     const int dir = S_ISDIR(st->st_mode);
     const uint64_t size = dir ? 0 : (uint64_t)st->st_size;
@@ -682,7 +685,7 @@ static void write_fat_stat(uint32_t out, const struct stat *st) {
     psp_write32(out + 0, (dir ? FIO_S_IFDIR : FIO_S_IFREG) | (ro ? 0x016Du : 0x01FFu));
     psp_write32(out + 4, (dir ? FIO_SO_IFDIR : FIO_SO_IFREG) | (ro ? 0x01u : 0));
     psp_write64(out + 8, size);
-    write_date(out + 16, st->st_ctime, 1);
+    write_date(out + 16, st->st_mtime, 1);
     write_date(out + 32, st->st_atime, 0);
     write_date(out + 48, st->st_mtime, 1);
 }
@@ -988,10 +991,21 @@ static int iso_lookup(const char *guest, iso_entry *e)
     return 0;
 }
 
+/* A new name with no directory of its own stays beside the old file, whatever
+ * the current directory is. Not measured on a PSP; Peace Walker installs a file
+ * under another name, renames it to a bare "BGM.PDT" and then looks for it in
+ * the same directory, so any other reading loses what it has installed. */
 static void hle_Rename(void) {
     char a[512], b[512], ha[1024], hb[1024];
     psp_str(psp_arg(0), a, sizeof a);
     psp_str(psp_arg(1), b, sizeof b);
+    const char *cut = strrchr(a, '/');
+    if (cut && !strchr(b, '/') && !strchr(b, ':')) {
+        char name[512];
+        const size_t dir = (size_t)(cut - a) + 1;
+        snprintf(name, sizeof name, "%s", b);
+        snprintf(b, sizeof b, "%.*s%s", (int)dir, a, name);
+    }
     map_path(a, ha, sizeof ha);
     map_path(b, hb, sizeof hb);
     psp_ret(rename(ha, hb) == 0 ? 0 : IO_ERROR_NOENT);
