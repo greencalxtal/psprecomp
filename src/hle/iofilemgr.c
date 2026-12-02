@@ -1672,6 +1672,18 @@ static void hle_LseekAsync(void) {
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
+/* sceIoIoctlAsync(fd, cmd, in, inlen, out, outlen). 0x01010005 on a disc file
+ * only moves the drive's head ahead of a read (PSPSDK calls it the preparatory
+ * seek), so there is nothing to do; any other command is refused. */
+static void hle_IoctlAsync(void) {
+    io_file *h = async_arg();
+    if (!h) return;
+    if (psp_arg(1) != 0x01010005u)
+        fprintf(stderr, "psprecomp: sceIoIoctlAsync command 0x%08X not implemented\n", psp_arg(1));
+    async_done(h, psp_arg(1) == 0x01010005u ? 0 : (int64_t)(int32_t)0x80010086u);
+    psp_ret(SCE_KERNEL_ERROR_OK);
+}
+
 /* The descriptor stays alive until the result is collected -- the close is
  * the operation being waited on, and freeing the slot now would leave nothing
  * to poll. */
@@ -1824,6 +1836,7 @@ void psp_io_register(void) {
     psp_hle_register(0x779103A0, "IoFileMgrForUser", "sceIoRename", hle_Rename);
     psp_hle_register(0xACE946E8, "IoFileMgrForUser", "sceIoGetstat", hle_Getstat);
 
+    psp_hle_register(0xE95A012B, "IoFileMgrForUser", "sceIoIoctlAsync",  hle_IoctlAsync);
     psp_hle_register(0x89AA9906, "IoFileMgrForUser", "sceIoOpenAsync",   hle_OpenAsync);
     psp_hle_register(0xA0B5A7C2, "IoFileMgrForUser", "sceIoReadAsync",   hle_ReadAsync);
     psp_hle_register(0x0FACAB19, "IoFileMgrForUser", "sceIoWriteAsync",  hle_WriteAsync);
