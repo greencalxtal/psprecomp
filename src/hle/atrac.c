@@ -237,7 +237,7 @@ int psp_at3_decode(psp_at3_dec *d, const uint8_t *in, uint32_t len, int16_t *out
     av_frame_unref(d->fr);
     return (int)n;
 }
-#else
+#elif !PSPRECOMP_AT3_EXTERNAL   /* the host provides psp_at3_* */
 struct psp_at3_dec { int unused; };
 psp_at3_dec *psp_at3_open(uint32_t codec, uint32_t block_align, uint32_t channels,
                           uint32_t sample_rate, const uint8_t *extradata, uint32_t extradata_size) {
