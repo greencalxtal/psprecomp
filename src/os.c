@@ -133,6 +133,16 @@ void psp_os_cond_wait(psp_os_cond *c, psp_os_mutex *m) {
 }
 
 int psp_os_cond_wait_until(psp_os_cond *c, psp_os_mutex *m, uint64_t deadline_ns) {
+#if defined(__vita__)
+    /* Its conditions wait on the real-time clock whatever they are told, so
+     * the deadline moves over to it: taken as it stood it was long past, and
+     * every timed wait ended at once. */
+    const uint64_t mono = psp_os_mono_ns();
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    const uint64_t left = deadline_ns > mono ? deadline_ns - mono : 0;
+    deadline_ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec + left;
+#endif
     const struct timespec t = {
         (time_t)(deadline_ns / 1000000000ull),
         (long)(deadline_ns % 1000000000ull),
