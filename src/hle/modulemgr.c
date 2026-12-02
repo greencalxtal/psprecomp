@@ -259,7 +259,16 @@ static uint32_t load(const uint8_t *file, size_t len, const char *what) {
     psp_module_image im;
     memset(&im, 0, sizeof im);
     const int rc = g_loader(file, len, &im);
-    if (rc != 0) {
+    if ((uint32_t)rc == SCE_ERROR_KERNEL_UNKNOWN_MODULE_FILE && !memcmp(file, "~SCE", 4)) {
+        /* One of Sony's own libraries, shipped on the disc in its wrapper and
+         * not recompiled with the game. The runtime answers its calls, or
+         * reports them unimplemented by name; the load itself succeeds. It
+         * has no code here, so no extent and nothing to run. The partition
+         * gives up the file's size, an estimate of what the console takes. */
+        im.block = psp_sysmem_alloc((uint32_t)len, 0);
+        if (!im.block) return SCE_KERNEL_ERROR_NO_MEMORY;
+        snprintf(im.name, sizeof im.name, "(firmware library)");
+    } else if (rc != 0) {
         if ((uint32_t)rc == SCE_ERROR_KERNEL_UNKNOWN_MODULE_FILE)
             fprintf(stderr, "psprecomp: %s is not a module this game was prepared with\n", what);
         return (uint32_t)rc;
@@ -274,7 +283,7 @@ static uint32_t load(const uint8_t *file, size_t len, const char *what) {
     if (!m->block) { m->used = 0; forget(m); return SCE_KERNEL_ERROR_NO_MEMORY; }
     m->used = 1;
     m->id = psp_threadman_next_uid();
-    psp_interrupt_set_module(im.lo, im.hi, im.gp);
+    if (im.hi) psp_interrupt_set_module(im.lo, im.hi, im.gp);
     fprintf(stderr, "psprecomp: loaded module %.28s (%s) at 0x%08X..0x%08X as 0x%X\n",
             im.name, what, im.lo, im.hi, m->id);
     return m->id;
