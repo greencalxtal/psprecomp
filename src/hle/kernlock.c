@@ -717,7 +717,19 @@ static void hle_ReferLwMutexStatusByID(void) {
     lw_refer(find_lw(psp_arg(0)), psp_arg(1));
 }
 
-static void hle_LockLwMutexCB(void) { psp_threadman_cb_begin(); hle_LockLwMutex(); psp_threadman_cb_end(); }
+/* Callbacks are delivered only when the lock has to wait. A lightweight mutex
+ * that is free, or already the caller's, is taken by user-mode code without
+ * entering the kernel, so there is nothing to deliver them. Inferred from that
+ * design, not measured on a PSP. Peace Walker depends on it: it locks one
+ * while holding a semaphore its own pending power callback takes. */
+static void hle_LockLwMutexCB(void) {
+    const uint32_t wa = psp_arg(0);
+    const int waits = !lw_bad_pointer(wa) && psp_read32(wa + LW_COUNT) != 0 &&
+                      psp_read32(wa + LW_THREAD) != psp_sched_current();
+    if (waits) psp_threadman_cb_begin();
+    hle_LockLwMutex();
+    if (waits) psp_threadman_cb_end();
+}
 
 void psp_kernlock_register_lw(void) {
     PSP_STATE_KEEP(g_lw);
