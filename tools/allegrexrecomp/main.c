@@ -492,6 +492,11 @@ static int cmd_cover(const char *path) {
 /* Load a decrypted module and run discovery over it. On success the caller
  * owns both `b` (psp_blob_free) and `an` (a_analysis_free). Shared by `funcs`
  * and `emit`, which differ only in what they do with the result. */
+/* Addresses other modules enter this one at (emit --entries): also places to
+ * start discovery from, since nothing inside the module may lead there. */
+static const uint32_t *g_entries;
+static int g_nentries;
+
 static int load_and_discover(const char *path, const uint32_t *base, psp_blob *b, elf_info *e,
                              a_analysis *an, int *out_nseeds, int *out_nexports,
                              int *out_nptr, int *out_scanned) {
@@ -587,7 +592,7 @@ static int load_and_discover(const char *path, const uint32_t *base, psp_blob *b
 
     /* Size the buffer from an actual count rather than a guessed maximum. */
     int nptr_avail = psp_collect_pointer_seeds(b->data, b->size, e, bias, NULL, 0);
-    int cap = 1 + 512 + nptr_avail;
+    int cap = 1 + 512 + nptr_avail + g_nentries;
     uint32_t *seeds = (uint32_t *)malloc((size_t)cap * sizeof *seeds);
     if (!seeds) { psp_blob_free(b); return -1; }
 
@@ -606,6 +611,8 @@ static int load_and_discover(const char *path, const uint32_t *base, psp_blob *b
                                          seeds + nseeds, cap - nseeds);
     if (nptr > cap - nseeds) nptr = cap - nseeds;
     nseeds += nptr;
+    for (int i = 0; i < g_nentries && nseeds < cap; i++)
+        if (a_in_range(an, g_entries[i])) seeds[nseeds++] = g_entries[i];
 
     /* A statically linked module (ET_EXEC) has empty relocation sections — its
      * addresses are absolute, so there is nothing for the loader to patch and
@@ -952,6 +959,8 @@ static int cmd_emit(const char *path, const char *outdir, const char *prefix,
     elf_info e;
     a_analysis an;
 
+    g_entries = entries;
+    g_nentries = nentries;
     if (load_and_discover(path, base, &b, &e, &an, NULL, NULL, NULL, NULL) != 0) return 1;
 
     /* Addresses other modules enter this one at (--entries). */
