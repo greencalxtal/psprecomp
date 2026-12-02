@@ -1026,7 +1026,10 @@ static void emit_function(ectx *c, const a_func *fn) {
         }
 
         if (in.is_call) {                        /* jal / jalr */
-            if (have_slot) { comment(c, &slot); emit_simple(c, &slot, "    "); }
+            /* The target is read before the slot, and the link is visible to
+             * the slot. JALR uses rd, not necessarily ra. */
+            if (in.is_indirect)
+                fprintf(f, "    { uint32_t _target = %s;\n", RN[in.rs]);
             /* Set $ra.
              *
              * Recompiled calls are C calls and `jr $ra` is emitted as `return`,
@@ -1041,8 +1044,10 @@ static void emit_function(ectx *c, const a_func *fn) {
              * $ra held a stack address at the stall. The branch-and-link forms
              * a few lines above already did this correctly; jal and jalr --
              * every ordinary call in the program -- did not. */
-            fprintf(f, "    %s = 0x%08Xu;\n", RN[31], a + 8);
-            if (in.is_indirect) fprintf(f, "    psp_dispatch(%s);\n", RN[in.rs]);
+            unsigned link = in.is_indirect ? in.rd : 31;
+            if (link) fprintf(f, "    %s = 0x%08Xu;\n", RN[link], a + 8);
+            if (have_slot) { comment(c, &slot); emit_simple(c, &slot, "    "); }
+            if (in.is_indirect) fprintf(f, "    psp_dispatch(_target); }\n");
             else                emit_static_call(c, in.target);
             if (have_slot && c->is_label[widx(an, a + 4)]) emit_slot_alias(c, a, &slot, 1);
             a += 4;
@@ -1064,12 +1069,13 @@ static void emit_function(ectx *c, const a_func *fn) {
         }
 
         if (in.is_indirect) {                    /* jr $rN — computed jump */
+            fprintf(f, "    { uint32_t _jt = %s;\n", RN[in.rs]);
             if (have_slot) { comment(c, &slot); emit_simple(c, &slot, "    "); }
             if (local_reentry) {
                 /* Our own label: jump, as the hardware does. Anything else is a
                  * genuine cross-function transfer and still goes out through
                  * the table. */
-                fprintf(f, "    { uint32_t _jt = %s;\n", RN[in.rs]);
+
                 fprintf(f, "      switch (_jt) {\n");
                 for (uint32_t la = fn->start; la < fn->end; la += 4) {
                     if (!owned_by(an, la, owner) || !c->is_label[widx(an, la)]) continue;
@@ -1081,7 +1087,7 @@ static void emit_function(ectx *c, const a_func *fn) {
                 fprintf(f, "      }\n");
                 fprintf(f, "      psp_dispatch(_jt); }\n    return;\n");
             } else {
-                fprintf(f, "    psp_dispatch(%s);\n    return;\n", RN[in.rs]);
+                fprintf(f, "    psp_dispatch(_jt); }\n    return;\n");
             }
             if (have_slot && c->is_label[widx(an, a + 4)]) emit_slot_alias(c, a, &slot, 0);
             a += 4;

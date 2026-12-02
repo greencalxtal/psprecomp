@@ -229,7 +229,9 @@ static void test_indirect_call_is_not_terminal(void) {
         const char *end = strstr(body, "\n}\n");
         if (end) {
             char *tail = strndup(body, (size_t)(end - body));
-            CHECK(tail && strstr(tail, "psp_dispatch(r_t9)"),
+            /* The target is latched before the delay slot runs. */
+            CHECK(tail && strstr(tail, "_target = r_t9") &&
+                  strstr(tail, "psp_dispatch(_target)"),
                   "indirect call: the call itself must be emitted");
             CHECK(tail && (strstr(tail, "psp_func_08830008()") ||
                            strstr(tail, "psp_dispatch(0x08830008u)")),
