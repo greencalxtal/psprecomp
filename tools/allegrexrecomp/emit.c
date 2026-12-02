@@ -1484,6 +1484,9 @@ int a_emit(const a_analysis *an, const emit_opts *o) {
         fprintf(f, "};\n");
     }
     fprintf(f, "void %s(void) {\n", register_name(o));
+    /* Import thunks too: code in another module may call them by address. */
+    for (int i = 0; i < an->nimports; i++)
+        fprintf(f, "    psp_register(0x%08Xu, psp_import_%08X);\n", an->imports[i], an->imports[i]);
     for (int i = 0; i < an->nfuncs; i++)
         fprintf(f, "    psp_register(0x%08Xu, psp_%s_%08X);\n", an->funcs[i].addr,
                 is_replaced(o, an->funcs[i].addr) ? "replaced" : "func", an->funcs[i].addr);
