@@ -610,6 +610,7 @@ static struct {
     float mat_emissive[3], mat_ambient[3], mat_diffuse[3], mat_specular[3];
     float mat_spec_coef;
     float global_amb[3];
+    int   global_amb_fade;   /* 255 - its alpha, so that zero is opaque */
     int   world_n, view_n, proj_n;
     float vp_xs, vp_ys, vp_zs, vp_xc, vp_yc, vp_zc;
     float off_x, off_y;
@@ -3085,6 +3086,11 @@ static void light_vertex(const float model[3], const float nm[3], uint32_t *rgba
      * is supplying the ambient. */
     uint32_t c = (g_tl.mat_update & PSP_MAT_AMBIENT) ? (*rgba & 0xFF000000u)
                                        : ((uint32_t)(g_tl.mat_alpha & 0xFF) << 24);
+    /* The global ambient's alpha scales it. Peace Walker fades whole menu
+     * layers this way: a black cover at 0xFF with the ambient's alpha at 0 is
+     * meant to be unseen. Not measured on a PSP; software backend only. */
+    if (g_tl.global_amb_fade)
+        c = (uint32_t)lit_mul((int)(c >> 24), 255 - g_tl.global_amb_fade) << 24;
     uint32_t s = 0;
     for (int k = 0; k < 3; k++) {
         if (!g_tl.light_mode) { out[k] += sec[k]; sec[k] = 0; }
@@ -4703,7 +4709,7 @@ static void set_register(uint32_t cmd, uint32_t arg) {
     case GE_AMBIENTALPHA:     g_tl.mat_alpha = (int)(arg & 0xFF); break;
     case GE_MATERIALSPECCOEF: g_tl.mat_spec_coef = ge_float(arg); break;
     case GE_AMBIENTLIGHT:     ge_colour3(arg, g_tl.global_amb); break;
-    case GE_AMBIENTLIGHTALPHA: break;   /* the global ambient's alpha does not reach a vertex */
+    case GE_AMBIENTLIGHTALPHA: g_tl.global_amb_fade = 255 - (int)(arg & 0xFF); break;
 
     case GE_FRAMEBUFPIXFORMAT:
         g_ge.fbfmt = arg & 3;
