@@ -462,7 +462,10 @@ static uint32_t k0_area(const psp_thread *t) {
  * the four words (0xCC in step 25, whose thread scribbles over the stack
  * first), and hardware has none. The last pair look like the fill and are
  * not, for the same reason. What the rest of the 0x100 area above the
- * argument block holds was not logged.
+ * argument block holds was not logged; it is zeroed here. Peace Walker's libc
+ * takes the word at $k0+4 for the thread's reent pointer unless it is zero,
+ * and no code of the game's writes it before atan2f(0, 0) wants errno: with
+ * the fill there, errno was at 0xFFFFFFFF.
  *
  * That is the k0 area a PSP keeps at the top of every thread stack, and the
  * top 0x100 bytes of the stack are reserved for it -- which is also where
@@ -475,7 +478,7 @@ static void prepare_stack(const psp_thread *t) {
         psp_mem_mark_write(t->stack_base, t->stack_size);
     }
     const uint32_t end = t->stack_base + t->stack_size;    /* stackEnd */
-    for (uint32_t a = end - 16 * 4; a < end - 2 * 4; a += 4)
+    for (uint32_t a = end - THREAD_K0_SIZE; a < end - 2 * 4; a += 4)
         psp_write32(a, 0);
     psp_write32(t->stack_base, t->uid);
     psp_write32(end - 16 * 4, t->uid);
