@@ -954,6 +954,7 @@ static int renderer_is_gl(void) { return strcmp(psp_render_current()->name, "gl"
  * the wrong backend. That is the shape of failure this project keeps
  * finding: a call that quietly answers something other than what was
  * asked. */
+const psp_render_backend *psp_host_render_backend(void) __attribute__((weak));
 static int select_renderer(const psp_settings *settings) {
     const char *render = psp_renderer_name(settings->render);
 
@@ -964,6 +965,10 @@ static int select_renderer(const psp_settings *settings) {
     const psp_render_backend *gl = render_gl_backend();
     if (gl && psp_render_register(gl) != 0)
         fprintf(stderr, "render: could not register the GL backend\n");
+
+    /* A host with a backend of its own (a console port) has it used. */
+    const psp_render_backend *own = psp_host_render_backend ? psp_host_render_backend() : NULL;
+    if (own && psp_render_register(own) == 0) render = own->name;
 
     if (psp_render_select(render) != 0) {
         fprintf(stderr, "unknown render backend \"%s\"\navailable:", render);

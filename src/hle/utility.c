@@ -1060,9 +1060,13 @@ static void sd_card_unlock(int fd) {
 static void sd_sync_dir(const char *guest) {
 #ifndef _WIN32
     char host[1024]; psp_io_host_path(guest, host, sizeof host);
+#if defined(__vita__)
+    (void)host;     /* a directory cannot be synced here: fsync on one fails */
+#else
     int fd = open(host, O_RDONLY | O_DIRECTORY);
     if (fd >= 0) { if (fsync(fd)) sd_io_error = 1; close(fd); }
     else sd_io_error=1;
+#endif
 #else
     (void)guest;
 #endif

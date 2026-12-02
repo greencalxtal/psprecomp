@@ -192,6 +192,19 @@ static int logging(void) {
     return g_log;
 }
 
+/* PSPRECOMP_HLE_LOG=sceIo,sceUtility logs only the calls whose name starts with
+ * one of those; 1 logs all of them. */
+static int log_wants(const char *name) {
+    if (!logging()) return 0;
+    const char *v = getenv("PSPRECOMP_HLE_LOG");
+    if (!v || !strcmp(v, "1")) return 1;
+    for (; *v; v += strcspn(v, ","), v += *v == ',') {
+        const size_t n = strcspn(v, ",");
+        if (n && name && !strncmp(name, v, n)) return 1;
+    }
+    return 0;
+}
+
 /* One line of that log for the call being made: the calling thread, what was
  * called, as `fmt` describes it, and the first four arguments. */
 static void log_call(const char *fmt, ...) {
@@ -403,7 +416,14 @@ static void call_entry(int i, uint32_t nid) {
      * exit-the-game calls never return, so a line emitted afterwards
      * would omit exactly the call that ended the run. The result comes
      * back on its own line for the calls that do return. */
-    if (logging()) log_call("%-36s", g_entry[i].name ? g_entry[i].name : "(unnamed)");
+    const int logged = log_wants(g_entry[i].name);
+    if (logged) {
+        char text[96] = "";
+        if (g_entry[i].name && !strncmp(g_entry[i].name, "sceIo", 5) && psp_mem_ptr(psp_arg(0), 1))
+            psp_str(psp_arg(0), text, sizeof text);     /* a path or a device, or junk */
+        for (char *c = text; *c; c++) if (*c < 32 || *c > 126) { *c = 0; break; }
+        log_call("%-36s \"%s\" ", g_entry[i].name ? g_entry[i].name : "(unnamed)", text);
+    }
     {
         const char *tn = trace_name();
         if (tn && g_entry[i].name && !strcmp(tn, g_entry[i].name)) {
@@ -415,7 +435,7 @@ static void call_entry(int i, uint32_t nid) {
     g_fn[i]();
     if (work_begin && g_host_work)
         g_host_work(nid, psp_os_mono_ns() - work_begin);
-    if (logging())
+    if (logged)
         fprintf(stderr, "hle: [%05X] %-36s  = 0x%08X\n",
                 psp_sched_current(), "", psp_cpu.r[PSP_REG_V0]);
     if (psp_cpu.r[PSP_REG_V0] == 0) note_zero(nid, g_entry[i].name, 1);
