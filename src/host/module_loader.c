@@ -35,6 +35,10 @@ static const psp_title_module *known(const uint8_t *file, size_t len) {
     for (int i = 0; i < SHA1_DIGEST_SIZE; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
     for (unsigned i = 0; i < psp_title_info.module_count; i++)
         if (!strcmp(psp_title_info.modules[i].sha1, hex)) return &psp_title_info.modules[i];
+    /* Named once: a game may ask again for ever. */
+    static char last[sizeof hex];
+    if (strcmp(last, hex)) fprintf(stderr, "psprecomp: unknown module file, SHA-1 %s (%zu bytes)\n", hex, len);
+    memcpy(last, hex, sizeof hex);
     return NULL;
 }
 
