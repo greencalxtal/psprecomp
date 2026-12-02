@@ -1886,7 +1886,33 @@ static void sw_point_sample(const psp_vertex *v, void *opaque) {
     shade_pixel(x, y, v->z, apply_fog(col, v->fog));
 }
 
+/* Skipping draws in long scripted runs, so they pay for the rasteriser only
+ * where somebody looks. Both lose what a game draws once and keeps.
+ *   PSPRECOMP_RENDER_FROM=<polls>  nothing before that many pad reads
+ *   PSPRECOMP_RENDER_SPARSE=1      with PSPRECOMP_FRAMES, only the few flips
+ *                                  that lead to a dumped frame */
+uint32_t psp_ctrl_polls(void);               /* hle.h, which this file does without */
+uint32_t psp_display_flips_to_dump(void);
+
+static int g_skip;
+void psp_render_skip(int on) { g_skip = on; }
+
+static int skip_draw(void) {
+    if (g_skip) return 1;
+    static int64_t from = -1;
+    static int sparse;
+    if (from < 0) {
+        const char *e = getenv("PSPRECOMP_RENDER_FROM");
+        const char *p = getenv("PSPRECOMP_RENDER_SPARSE");
+        from = e && *e ? atoll(e) : 0;
+        sparse = p && *p && *p != '0';
+    }
+    if (from && (int64_t)psp_ctrl_polls() < from) return 1;
+    return sparse && psp_display_flips_to_dump() > 2;
+}
+
 static void sw_draw(int prim, const psp_vertex *v, int count) {
+    if (skip_draw()) return;
     g_cur_prim = prim;
     const uint64_t t0 = now_ns();
     switch (prim) {

@@ -410,6 +410,10 @@ typedef struct {
  * something else, so check it. */
 int psp_render_select(const char *name);
 
+/* While on, the software backend draws nothing: a tool that only looks now and
+ * then turns it off a few frames before it does. */
+void psp_render_skip(int on);
+
 /* Decode one mip level of a texture into `out` as RGBA8, through the same
  * sampler the software backend draws with -- five formats, both CLUT widths
  * with their shift/mask/start paging, and the byte swizzle. A GPU backend must

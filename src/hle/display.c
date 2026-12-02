@@ -229,8 +229,17 @@ const uint32_t *psp_display_best(void)       { return g_best; }
  * bug from a bright moment or a camera move -- and a washed-out still is
  * exactly the case where those are indistinguishable. A spread across the run
  * can. */
+static int g_seq_n, g_seq_every = 1;
+
+/* Flips still to come before the next dumped frame, for render.c's
+ * PSPRECOMP_RENDER_SPARSE. 0 when the next flip is dumped. */
+uint32_t psp_display_flips_to_dump(void) {
+    const int past = g_seq_n % g_seq_every;
+    return (uint32_t)(past ? g_seq_every - past : 0);
+}
+
 static void dump_frame_seq(uint32_t base) {
-    static const char *prefix; static int looked; static int every, n, written;
+    static const char *prefix; static int looked; static int every, written;
     if (!looked) {
         looked = 1;
         prefix = getenv("PSPRECOMP_FRAMES");
@@ -238,14 +247,18 @@ static void dump_frame_seq(uint32_t base) {
         const char *e = getenv("PSPRECOMP_FRAMES_EVERY");
         every = (e && *e) ? atoi(e) : 30;
         if (every < 1) every = 1;
+        g_seq_every = every;
     }
-    if (!prefix || !base || g_fb_format != PSP_DISPLAY_PIXEL_FORMAT_8888) return;
-    if (n++ % every) return;
+    if (!prefix || !base) return;
+    static int64_t from = -1;                /* nothing is drawn before it: render.c */
+    if (from < 0) { const char *e = getenv("PSPRECOMP_RENDER_FROM"); from = e ? atoll(e) : 0; }
+    if ((int64_t)psp_ctrl_polls() < from) return;
+    if (g_seq_n++ % every) return;
     if (written >= 400) return;              /* ~150MB ceiling, stated not silent */
 
     char path[1024];
     snprintf(path, sizeof path, "%s-%04d.ppm", prefix, written);
-    if (write_ppm(path, base, PSP_DISPLAY_PIXEL_FORMAT_8888) == 0) written++;
+    if (write_ppm(path, base, g_fb_format) == 0) written++;
 }
 
 static void score_frame(uint32_t base) {
