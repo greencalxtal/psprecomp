@@ -21,7 +21,9 @@
 /* Timer handlers one idle handoff may run before it gives up; see there. */
 #define IDLE_TIMER_CAP    100000
 #define IDLE_GE_CAP       100000
+#ifndef PSP_HOST_STACK_SIZE          /* a console names its own */
 #define PSP_HOST_STACK_SIZE (16u * 1024u * 1024u)
+#endif
 
 typedef struct {
     int             used;

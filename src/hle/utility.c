@@ -2185,7 +2185,16 @@ static void host_zone_now(int *minutes, int *dst) {
 #ifndef _WIN32
     if (!localtime_r(&now, &tm)) return;
     *dst = tm.tm_isdst > 0;
+#if defined(__vita__)
+    /* newlib keeps no offset in struct tm: the difference from UTC's reading. */
+    struct tm utc;
+    if (gmtime_r(&now, &utc)) {
+        utc.tm_isdst = tm.tm_isdst;
+        *minutes = (int)(difftime(now, mktime(&utc)) / 60.0) - (*dst ? 60 : 0);
+    }
+#else
     *minutes = (int)(tm.tm_gmtoff / 60) - (*dst ? 60 : 0);
+#endif
 #else
     long west = 0;
     if (localtime_s(&tm, &now) || _get_timezone(&west)) return;

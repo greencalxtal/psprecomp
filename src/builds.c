@@ -42,6 +42,9 @@ static int is_file(const char *path) {
 
 /* A folder the importer made for a build: a real directory, not a link,
  * with the game and its record. */
+#ifndef PATH_MAX
+#  define PATH_MAX 1024     /* newlib on the Vita names none */
+#endif
 static int is_build(const char *dir) {
     struct stat st;
     if (lstat(dir, &st) || !S_ISDIR(st.st_mode)) return 0;

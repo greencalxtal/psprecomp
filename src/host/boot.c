@@ -73,6 +73,15 @@ enum { SCREEN_W = 480, SCREEN_H = 272 };   /* the PSP's panel, fixed */
  * fatal to the caller by default, which is right for a shipped port and useless
  * here -- the whole point is to see how far the boot gets before it stops. */
 
+#if defined(__vita__)
+/* No POSIX signals: a host fault ends the process and the console writes its
+ * own crash dump. Only traps and misses come back here. */
+#  define sigjmp_buf       jmp_buf
+#  define sigsetjmp(b, m)  setjmp(b)
+#  define siglongjmp       longjmp
+#  define alarm(s)         ((void)(s))
+#endif
+
 static sigjmp_buf g_abort;
 static volatile sig_atomic_t g_abort_valid;
 /* Why the guarded call stopped. */
@@ -652,6 +661,10 @@ static void install_bad_hook(void) {
                (unsigned long long)g_bad_trap_at);
 }
 
+#if defined(__vita__)
+static void install_alt_stack(void) { }
+static void install_handlers(void) { }
+#else
 #define ALT_STACK_SIZE ((size_t)(SIGSTKSZ < 65536 ? 65536 : SIGSTKSZ))
 
 /* Freed when its thread ends: a save state loaded while the game runs ends
@@ -713,6 +726,8 @@ static void on_signal(int sig) {
     abort_to_main();
 }
 
+#endif
+
 static const char *reason_str(void) {
     switch (g_reason) {
     case STOP_NONE:    break;
@@ -725,6 +740,7 @@ static const char *reason_str(void) {
     return "?";
 }
 
+#if !defined(__vita__)
 static void install_handlers(void) {
     static char altstack[SIGSTKSZ < 65536 ? 65536 : SIGSTKSZ];
     stack_t ss = { .ss_sp = altstack, .ss_size = sizeof altstack, .ss_flags = 0 };
@@ -740,6 +756,7 @@ static void install_handlers(void) {
     sigaction(SIGABRT, &sa, NULL);
     sigaction(SIGALRM, &sa, NULL);
 }
+#endif
 
 /* Run one guest call with a wall-clock bound, reporting rather than dying. */
 static int guarded_call(uint32_t addr, unsigned timeout_s, const char *what) {

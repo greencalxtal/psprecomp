@@ -106,6 +106,16 @@ uint64_t psp_os_mono_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+#if defined(__vita__)
+/* No clock_nanosleep here: the remaining time, and never less than asked. */
+int sceKernelDelayThread(unsigned int us);
+void psp_os_sleep_until_ns(uint64_t deadline_ns) {
+    for (uint64_t now; (now = psp_os_mono_ns()) < deadline_ns;) {
+        const uint64_t us = (deadline_ns - now + 999u) / 1000u;
+        sceKernelDelayThread(us > 1000000u ? 1000000u : (unsigned)us);
+    }
+}
+#else
 void psp_os_sleep_until_ns(uint64_t deadline_ns) {
     const struct timespec t = {
         (time_t)(deadline_ns / 1000000000ull),
@@ -113,6 +123,7 @@ void psp_os_sleep_until_ns(uint64_t deadline_ns) {
     };
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL) == EINTR) {}
 }
+#endif
 
 void psp_os_lock(psp_os_mutex *m)   { pthread_mutex_lock(m); }
 void psp_os_unlock(psp_os_mutex *m) { pthread_mutex_unlock(m); }
