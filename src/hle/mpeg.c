@@ -203,10 +203,13 @@ static mpeg_ctx g_mpeg[MAX_MPEG];
 enum {
     MPEG_TRACE_INIT_AU     = 10,   /* sceMpegInitAu */
     MPEG_TRACE_PUT         = 20,   /* sceMpegRingbufferPut */
+    MPEG_TRACE_AVC_AU      = 33,   /* sceMpegGetAvcAu: frames, stamp, the sound's stamp, bytes not decoded yet */
+    MPEG_TRACE_AVC_OUT     = 43,   /* sceMpegAvcDecode: frames, whether it gave a picture, stamp, the sound's stamp */
     MPEG_TRACE_ATRAC_AU    = 31,   /* sceMpegGetAtracAu, a frame fetched */
     MPEG_TRACE_ATRAC_EMPTY = 32,   /* and none there, at most once a second */
     MPEG_TRACE_ATRAC_IN    = 40,   /* sceMpegAtracDecode, its access unit */
     MPEG_TRACE_ATRAC_OUT   = 41,   /* and what it decoded */
+    MPEG_TRACE_DELETE      = 50,   /* sceMpegDelete: frames, sound units fetched, video and sound bytes left */
     MPEG_TRACE_MEMORY      = 60,   /* 60-63: PSPRECOMP_MPEG_TRACE_MEMORY's 64 bytes */
 };
 static FILE *mpeg_trace_file(void) {
@@ -394,7 +397,12 @@ static void hle_MpegCreate(void) {
  * left, every movie but the last leaked its decoders and its streams. */
 static void hle_MpegDelete(void) {
     mpeg_ctx *context=ctx_of(psp_arg(0));
-    if (context) { ctx_release(context); context->used=0; }
+    if (context) {
+        mpeg_trace(MPEG_TRACE_DELETE,(uint32_t)context->frames,context->afetch.n,
+                   (uint32_t)(context->es_len-context->es_pos),(uint32_t)(context->aes_len-context->aes_pos));
+        if (mpeg_trace_file()) fflush(mpeg_trace_file());
+        ctx_release(context); context->used=0;
+    }
     psp_ret(0);
 }
 static void hle_RingbufferQueryMemSize(void) {
@@ -1317,6 +1325,20 @@ static int avc_pump(mpeg_ctx *c) {
         c->es_pos = nal_end;
         if (produced) break;          /* one picture per call */
     }
+    /* The decoder keeps the last picture to put it in order; at the end of
+     * the file it has to be asked for it. Measured on 21 movies of Peace
+     * Walker: each gave one picture fewer than it has. */
+    if (!produced && c->es_eof && c->frames) {
+        unsigned char *planes[3] = { 0, 0, 0 };
+        SBufferInfo info;
+        memset(&info, 0, sizeof info);
+        (*dec)->FlushFrame(dec, planes, &info);
+        if (info.iBufferStatus == 1 && planes[0]) {
+            c->frames++;
+            produced++;
+            if (pic_copy_out(c, planes, &info.UsrData.sSystemBuffer)) pic_assign_pts(c, c->es_len);
+        }
+    }
     return produced;
 }
 
@@ -1657,6 +1679,7 @@ static void hle_GetAvcAu(void) {
     if (mpeg_logging() && c->frames <= 3)
         fprintf(stderr, "mpeg: GetAvcAu -> frame %d, pts %u\n", c->frames, c->pts);
     fetch_note(&c->vfetch, c->pts);
+    mpeg_trace(MPEG_TRACE_AVC_AU, (uint32_t)c->frames, c->pts, c->atrac_pts, (uint32_t)(c->es_len - c->es_pos));
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 /* The audio access unit: the next ATRAC3+ frame of the movie.
@@ -1803,6 +1826,7 @@ static void hle_AvcDecode(void) {
     }
 
     const int got = c->pic_ready;
+    mpeg_trace(MPEG_TRACE_AVC_OUT, (uint32_t)c->frames, (uint32_t)got, c->pts, c->atrac_pts);
     if (got) {
         const uint64_t t0 = psp_os_mono_ns();
         write_picture(c, dst, stride ? stride : 512);

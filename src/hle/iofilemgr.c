@@ -366,9 +366,24 @@ static void open_host_file(const char *guest, uint32_t flags) {
     psp_ret((uint32_t)(i + FD_FIRST));
 }
 
+/* PSPRECOMP_OPEN_SWAP=A=B: a path with A in it is opened with B instead, to
+ * test a file in the place of another. */
+static void open_swap(char *guest, size_t size) {
+    const char *v = getenv("PSPRECOMP_OPEN_SWAP"), *eq = v ? strchr(v, '=') : NULL;
+    if (!eq || eq == v) return;
+    char from[256], out[1024];
+    snprintf(from, sizeof from, "%.*s", (int)(eq - v), v);
+    const char *at = strstr(guest, from);
+    if (!at) return;
+    snprintf(out, sizeof out, "%.*s%s%s", (int)(at - guest), guest, eq + 1, at + strlen(from));
+    snprintf(guest, size, "%s", out);
+    fprintf(stderr, "open swap: %s\n", guest);
+}
+
 static void hle_open_body(void) {
     char guest[512];
     psp_str(psp_arg(0), guest, sizeof guest);
+    open_swap(guest, sizeof guest);
     uint32_t flags = psp_arg(1);
 
     /* A disc path is served from the image if there is one. The raw device

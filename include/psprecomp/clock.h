@@ -25,9 +25,11 @@
 
 #include <stdint.h>
 
-/* 59.94 Hz, rounded to whole microseconds.  Display counters and vblank waits
- * must share the same grid or a game comparing them observes two clocks. */
-#define PSP_CLOCK_FRAME_US 16667u
+/* 59.94 Hz (1001/60000 s), rounded to whole microseconds.  Display counters and
+ * vblank waits must share the same grid or a game comparing them observes two
+ * clocks. It was 16667, which is 60 Hz: movies at 29.97 pictures a second ran
+ * 0.1% faster than their sound. Not measured on a PSP. */
+#define PSP_CLOCK_FRAME_US 16683u
 
 #ifdef __cplusplus
 extern "C" {
