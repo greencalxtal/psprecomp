@@ -4448,11 +4448,16 @@ static void ge_back_push(uint64_t pixels) {
     g_ge_fifo_i = (g_ge_fifo_i + 1) % GE_FIFO_PRIMS;
 }
 
+/* Time spent walking display lists, the backend's own calls included: for a host
+ * that wants to know how much of a frame is this and how much is the game. */
+uint64_t psp_ge_list_ns;
 static void run_list(ge_queue *q) {
     if (g_ge_walking || q->xpaused || q->hung) return;
     g_ge_walking = 1;
     const uint64_t _r0 = ge_prof_now();
+    const uint64_t list_t0 = ge_prof_ns();
     run_list_body(q);
+    psp_ge_list_ns += ge_prof_ns() - list_t0;
     q->t_x = g_ge_t;
     if (g_prof_on > 0) { g_prof_m[PROF_LIST] += ge_prof_now() - _r0; g_prof_lists++; }
     g_ge_walking = 0;
