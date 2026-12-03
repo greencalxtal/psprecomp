@@ -4451,12 +4451,22 @@ static void ge_back_push(uint64_t pixels) {
 /* Time spent walking display lists, the backend's own calls included: for a host
  * that wants to know how much of a frame is this and how much is the game. */
 uint64_t psp_ge_list_ns;
+/* The memory accesses of it, in a build that counts them (PSPRECOMP_COUNT_MEM). */
+uint64_t psp_ge_mem_count[2];
+extern uint64_t psp_mem_count[2][3] __attribute__((weak));
+static void mem_count_add(uint64_t sign) {
+    if (!&psp_mem_count) return;
+    for (int s = 0; s < 2; s++)
+        for (int i = 0; i < 3; i++) psp_ge_mem_count[s] += sign * psp_mem_count[s][i];
+}
 static void run_list(ge_queue *q) {
     if (g_ge_walking || q->xpaused || q->hung) return;
     g_ge_walking = 1;
     const uint64_t _r0 = ge_prof_now();
     const uint64_t list_t0 = ge_prof_ns();
+    mem_count_add(~0ull);
     run_list_body(q);
+    mem_count_add(1);
     psp_ge_list_ns += ge_prof_ns() - list_t0;
     q->t_x = g_ge_t;
     if (g_prof_on > 0) { g_prof_m[PROF_LIST] += ge_prof_now() - _r0; g_prof_lists++; }

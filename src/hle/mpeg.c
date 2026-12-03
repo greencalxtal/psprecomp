@@ -1326,7 +1326,7 @@ static int avc_pump(mpeg_ctx *c) {
         if (produced) break;          /* one picture per call */
     }
     /* The decoder keeps the last picture to put it in order; at the end of
-     * the file it has to be asked for it. Measured on 21 movies of Peace
+     * the file it has to be asked for it. Measured on 23 movies of Peace
      * Walker: each gave one picture fewer than it has. */
     if (!produced && c->es_eof && c->frames) {
         unsigned char *planes[3] = { 0, 0, 0 };

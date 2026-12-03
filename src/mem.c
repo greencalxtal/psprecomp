@@ -703,12 +703,22 @@ static inline void stamp(uint64_t *written, uint32_t off, uint32_t size) {
     written[(off + size - 1u) >> WRITE_GRANULE_SHIFT] = generation;
 }
 
+/* PSPRECOMP_COUNT_MEM (a build option): how many loads and stores of the game and
+ * the runtime go through here, by where they land. [load, store][RAM, module, slow] */
+#ifdef PSPRECOMP_COUNT_MEM
+uint64_t psp_mem_count[2][3];
+#define COUNT_MEM(store, w) (psp_mem_count[store][!(w) ? 2 : (w) == &g_module_window]++)
+#else
+#define COUNT_MEM(store, w) ((void)0)
+#endif
+
 /* The accessors themselves. Noinline, as the slow halves are: a game's link
  * optimizes its code together with the runtime (compile_game.py), and would
  * otherwise copy these into every load and store again. */
 #define FAST_READ(TYPE, slow)                                                 \
     const uint32_t a = addr & PSP_ADDR_MASK;                                  \
     const mem_window *w = window_at(a, (uint32_t)sizeof(TYPE), 0);            \
+    COUNT_MEM(0, w);                                                          \
     if (!w) return slow(addr);                                                \
     TYPE v;                                                                   \
     memcpy(&v, w->host + (a - w->base), sizeof v);                            \
@@ -719,6 +729,7 @@ static inline void stamp(uint64_t *written, uint32_t off, uint32_t size) {
 #define FAST_WRITE(TYPE, slow)                                                \
     const uint32_t a = addr & PSP_ADDR_MASK;                                  \
     const mem_window *w = window_at(a, (uint32_t)sizeof(TYPE), 1);            \
+    COUNT_MEM(1, w);                                                          \
     if (!w) { slow(addr, val); return; }                                      \
     const uint32_t off = a - w->base;                                         \
     uint64_t *const written = w->written;                                     \

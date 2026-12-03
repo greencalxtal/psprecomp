@@ -180,6 +180,7 @@ static void watch_hit(uint32_t addr) {
      * stack slots. Printing only a0-a3 and calling them "the arguments" hides
      * half of every call, and the half it hid was where a garbage vertex-type
      * word was being passed. */
+    fprintf(stderr, "         ra=0x%08X sp=0x%08X\n", psp_cpu.r[PSP_REG_RA], psp_cpu.r[PSP_REG_SP]);
     static const int ARGR[8] = { PSP_REG_A0, PSP_REG_A1, PSP_REG_A2, PSP_REG_A3,
                                  PSP_REG_T0, PSP_REG_T1, PSP_REG_T2, PSP_REG_T3 };
     static const char *ARGN[8] = { "a0","a1","a2","a3","t0","t1","t2","t3" };
@@ -592,6 +593,7 @@ static int     g_bad_top = 16;
 static uint64_t g_bad_stop_at, g_bad_trap_at;
 
 static void on_bad_access(uint64_t nth, uint32_t addr, int write, int width) {
+    if (nth == 1) { peek(); fflush(stdout); }   /* PSPRECOMP_PEEK, as it is at the fault */
     if (nth == 1 && !g_bad_snapshot) {
         /* Into a buffer rather than straight to stderr: this belongs next to
          * the register dump in the summary, and stderr at this moment is
