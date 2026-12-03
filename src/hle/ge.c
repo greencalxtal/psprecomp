@@ -54,6 +54,8 @@
 #endif
 static int      g_prof_on = -1;
 static uint64_t g_model_verts;      /* vertices handed to the backend's own transform */
+/* Work that repeats: matrix products, and skinned vertices by weights used. */
+static uint64_t g_wvp_n, g_wvp_same, g_skin_n, g_skin_w[9], g_skin_one;
 static uint64_t g_prof[6], g_prof_verts, g_prof_batches, g_prof_tsc0, g_prof_ns0;
 /* The interpreter on a GPU-transform backend, in g_prof_m: the model path's
  * decode and its backend append, the pixel-state pushes, whole list runs,
@@ -834,6 +836,25 @@ static void dump_interpreter_profile(FILE *out) {
         fprintf(out, " %02X:%.0fms/%lluk(%.0fns)", order[i], prof_ms((double)g_prof_op[order[i]], cyc_per_ns),
                 (unsigned long long)(g_prof_opn[order[i]] / 1000), (double)g_prof_op[order[i]] / cyc_per_ns / (double)g_prof_opn[order[i]]);
     fprintf(out, "\n");
+}
+
+void psp_ge_check_report(FILE *out);
+/* The same profile over a stretch of the run. */
+void psp_ge_profile_reset(void) {
+    memset(g_prof, 0, sizeof g_prof); memset(g_prof_m, 0, sizeof g_prof_m);
+    memset(g_prof_op, 0, sizeof g_prof_op); memset(g_prof_opn, 0, sizeof g_prof_opn);
+    memset(g_skin_w, 0, sizeof g_skin_w);
+    g_prof_verts = g_prof_batches = g_prof_lists = 0;
+    g_wvp_n = g_wvp_same = g_skin_n = g_skin_one = 0;
+}
+void psp_ge_profile_dump(FILE *out) {
+    if (g_prof_on <= 0) return;
+    dump_transform_profile(out);
+    dump_interpreter_profile(out);
+    fprintf(out, "matrix products: %llu, the same as the one before: %llu; skinned: %llu, by weights that are not 0:",
+            (unsigned long long)g_wvp_n, (unsigned long long)g_wvp_same, (unsigned long long)g_skin_n);
+    for (int i = 0; i < 9; i++) fprintf(out, " %llu", (unsigned long long)g_skin_w[i]);
+    fprintf(out, "; one weight of exactly 1: %llu\n", (unsigned long long)g_skin_one);
 }
 
 /* The texture state as last set, and every format and function used. */
@@ -1800,6 +1821,14 @@ static void ge_mat4_mul(const double a[4][4], const double b[4][4], double out[4
  * (projection and view first: scene 65 cannot tell that from view and world
  * first). World and view are 4 x 3, their last row 0 0 0 1. */
 static void ge_wvp(double m[4][4]) {
+    if (g_prof_on > 0) {
+        static float last[40];
+        float now[40];
+        memcpy(now, g_tl.proj, 64); memcpy(now + 16, g_tl.view, 48); memcpy(now + 28, g_tl.world, 48);
+        g_wvp_n++;
+        g_wvp_same += !memcmp(last, now, sizeof now);
+        memcpy(last, now, sizeof now);
+    }
     double p[4][4], v[4][4], w[4][4], pv[4][4];
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) {
@@ -1809,6 +1838,44 @@ static void ge_wvp(double m[4][4]) {
         }
     ge_mat4_mul(p, v, pv);
     ge_mat4_mul(pv, w, m);
+}
+
+/* Work kept from the draw before, and the integer form of the skinning: the same
+ * numbers sooner. psp_ge_reuse = 0 takes the long way, for an A/B in one run;
+ * PSPRECOMP_GE_CHECK=1 does both and counts the differences. */
+int psp_ge_reuse = 1;
+static uint64_t g_check_n, g_check_bad;
+static int ge_check(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("PSPRECOMP_GE_CHECK"); on = e && *e && *e != '0'; }
+    return on;
+}
+void psp_ge_check_report(FILE *out) {
+    if (ge_check()) fprintf(out, "GE check: %llu compared, %llu different\n",
+                            (unsigned long long)g_check_n, (unsigned long long)g_check_bad);
+}
+
+/* ge_wvp split for ge_clip_sp, made again only when a matrix has changed. A
+ * game sets its matrices once and draws many short primitives with them. */
+static const ge_sp (*wvp_split(void))[4] {
+    static ge_sp kept[4][4];
+    static float key[40];
+    static int ok;
+    float now[40];
+    memcpy(now, g_tl.proj, 64); memcpy(now + 16, g_tl.view, 48); memcpy(now + 28, g_tl.world, 48);
+    const int same = ok && psp_ge_reuse && !memcmp(key, now, sizeof key);
+    if (same && !ge_check()) return kept;
+    double m[4][4];
+    ge_sp sp[4][4];
+    ge_wvp(m);
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) sp[i][j] = ge_sp_of(m[i][j]);
+    if (same) {
+        g_check_n++;
+        for (int i = 0; i < 16; i++)
+            if (ge_bits(sp[i / 4][i % 4].v) != ge_bits(kept[i / 4][i % 4].v)) { g_check_bad++; break; }
+    }
+    memcpy(kept, sp, sizeof kept); memcpy(key, now, sizeof key); ok = 1;
+    return kept;
 }
 
 /* A model position to clip space through ge_wvp's matrix. */
@@ -1971,9 +2038,11 @@ static double ge_acc(double acc, double t) {
     return ge_c16(ge_trunc(acc / u) * u + ge_trunc(t / u) * u);
 }
 
+static int g_bone_i_ok;
 static void bones_cut(void) {
     for (int i = 0; i < 8 * 12; i++) g_bone16[i] = ge_c16(g_tl.bone[i]);
     g_bone16_ok = 1;
+    g_bone_i_ok = 0;
 }
 
 /* One axis of a skinned position (B[c][k] = bone[3k + c]), from the nw
@@ -2004,9 +2073,97 @@ static float ge_skin_normal_axis(const double *wi, int nw, const double v[3], in
     return (float)acc;
 }
 
+/* The accumulator above in integers: a number is s 2^(e - 15), |s| in
+ * [2^15, 2^16), or 0. All its inputs have 16 bits, a product of two fits 32 and
+ * a sum 18, so nothing is lost that ge_cut would keep. */
+typedef struct { int32_t s, e; } ge_i16;
+static ge_i16 g_bone_i[8 * 12];
+/* g_bone_i_ok: 1 made from g_bone16, -1 a bone is not finite */
+
+static inline int ge_i_of(double v, ge_i16 *o) {          /* v cut to 16 bits; 0 if not finite */
+    int64_t q = 0;
+    int e = 0;
+    const int k = ge_split(v, &q, &e);
+    o->s = k > 0 ? (int32_t)q : 0;
+    o->e = k > 0 ? e : 0;
+    return k >= 0;
+}
+static inline ge_i16 ge_i_mul(ge_i16 a, ge_i16 b) {       /* ge_c16(a * b) */
+    if (!a.s || !b.s) return (ge_i16){ 0, 0 };
+    const uint32_t m = (uint32_t)(a.s < 0 ? -a.s : a.s) * (uint32_t)(b.s < 0 ? -b.s : b.s);
+    const int up = (int)(m >> 31);                        /* 1 when it reaches 2^31 */
+    const int32_t q = (int32_t)(m >> (15 + up));
+    return (ge_i16){ (a.s ^ b.s) < 0 ? -q : q, a.e + b.e + up };
+}
+static inline ge_i16 ge_i_acc(ge_i16 a, ge_i16 t) {       /* ge_acc(a, t) */
+    if (!t.s) return a;
+    if (!a.s) return t;
+    const int E = a.e > t.e ? a.e : t.e;
+    const int da = E - a.e, dt = E - t.e;
+    const int32_t ma = a.s < 0 ? -a.s : a.s, mt = t.s < 0 ? -t.s : t.s;
+    const int32_t qa = da > 16 ? 0 : ma >> da, qt = dt > 16 ? 0 : mt >> dt;
+    const int32_t sum = (a.s < 0 ? -qa : qa) + (t.s < 0 ? -qt : qt);
+    if (!sum) return (ge_i16){ 0, 0 };
+    uint32_t m = (uint32_t)(sum < 0 ? -sum : sum);
+    const int top = 31 - __builtin_clz(m);                /* its leading bit: 15 as it should be */
+    m = top > 15 ? m >> (top - 15) : m << (15 - top);
+    return (ge_i16){ sum < 0 ? -(int32_t)m : (int32_t)m, E + top - 15 };
+}
+static inline float ge_i_float(ge_i16 a) { return a.s ? (float)ge_ldexp((double)a.s, a.e - 15) : 0.0f; }
+
+/* skin_mvert in integers, skipping the weights that are zero (a zero term adds
+ * nothing). 0 when an input is not finite: skin_mvert_long has those. */
+static int skin_mvert_int(ge_mvert *o, const float *w, int nw, int want_normal) {
+    if (!g_bone_i_ok) {
+        g_bone_i_ok = 1;
+        for (int i = 0; i < 8 * 12; i++) if (!ge_i_of(g_bone16[i], &g_bone_i[i])) g_bone_i_ok = -1;
+    }
+    if (g_bone_i_ok < 0) return 0;
+    ge_i16 v[3], nv[3], acc[3] = { { 0, 0 } }, nacc[3] = { { 0, 0 } };
+    for (int k = 0; k < 3; k++) if (!ge_i_of(o->pos[k], &v[k])) return 0;
+    if (want_normal) for (int k = 0; k < 3; k++) if (!ge_i_of(o->nrm[k], &nv[k])) return 0;
+    ge_i16 wi[8];
+    for (int i = 0; i < nw; i++) if (!ge_i_of(w[i], &wi[i])) return 0;
+    for (int i = 0; i < nw; i++) {
+        if (!wi[i].s) continue;
+        const int one = wi[i].s == 0x8000 && wi[i].e == 0;    /* exactly 1: the bone as it is */
+        const ge_i16 *B = &g_bone_i[12 * i];
+        for (int c = 0; c < 3; c++) {
+            ge_i16 b[4];
+            for (int k = 0; k < 4; k++) b[k] = one ? B[3 * k + c] : ge_i_mul(wi[i], B[3 * k + c]);
+            ge_i16 a = ge_i_acc(acc[c], b[3]);                /* translation, x, y, z */
+            for (int k = 0; k < 3; k++) a = ge_i_acc(a, ge_i_mul(b[k], v[k]));
+            acc[c] = a;
+            if (want_normal)
+                for (int k = 0; k < 3; k++) nacc[c] = ge_i_acc(nacc[c], ge_i_mul(b[k], nv[k]));
+        }
+    }
+    for (int c = 0; c < 3; c++) o->pos[c] = ge_i_float(acc[c]);
+    if (want_normal) for (int c = 0; c < 3; c++) o->nrm[c] = ge_i_float(nacc[c]);
+    return 1;
+}
+
+static void skin_mvert_long(ge_mvert *o, const float *w, int nw, int want_normal);
 /* Skin a vertex in place, position and normal, by the GE's arithmetic, with
  * its nw weights. */
 static void skin_mvert(ge_mvert *o, const float *w, int nw, int want_normal) {
+    if (g_prof_on > 0) {
+        int used = 0;
+        for (int i = 0; i < nw; i++) used += w[i] != 0.0f;
+        g_skin_n++; g_skin_w[used > 8 ? 8 : used]++;
+        g_skin_one += used == 1 && (w[0] == 1.0f || w[nw - 1] == 1.0f);
+    }
+    if (!g_bone16_ok) bones_cut();
+    if (!psp_ge_reuse) { skin_mvert_long(o, w, nw, want_normal); return; }
+    ge_mvert before = *o;
+    if (!skin_mvert_int(o, w, nw, want_normal)) { skin_mvert_long(o, w, nw, want_normal); return; }
+    if (ge_check()) {
+        skin_mvert_long(&before, w, nw, want_normal);
+        g_check_n++;
+        if (memcmp(before.pos, o->pos, sizeof o->pos) || memcmp(before.nrm, o->nrm, sizeof o->nrm)) g_check_bad++;
+    }
+}
+static void skin_mvert_long(ge_mvert *o, const float *w, int nw, int want_normal) {
     if (!g_bone16_ok) bones_cut();
     double wi[8];
     for (int i = 0; i < nw; i++) wi[i] = ge_c16(w[i]);
@@ -3319,7 +3476,7 @@ static void draw_model_batches(const psp_render_backend *be, uint32_t type, uint
 /* What every vertex of a draw transformed here shares. */
 typedef struct {
     const ge_vlayout *vl;
-    ge_sp wsp[4][4];          /* world, view and projection, as ge_clip_sp takes them */
+    const ge_sp (*wsp)[4];    /* world, view and projection, as ge_clip_sp takes them */
     int screen_space;         /* an orthographic projection: see draw_prim_transformed */
     int blended;              /* skinned, morphed or tessellated: read whole by read_mvert */
     int any_light, want_normal;
@@ -3565,10 +3722,7 @@ static void draw_prim_transformed(uint32_t type, uint32_t count, const ge_vlayou
         return;
     }
 
-    double wvp[4][4];
-    ge_wvp(wvp);
-    for (int i = 0; i < 4; i++)
-        for (int j = 0; j < 4; j++) d.wsp[i][j] = ge_sp_of(wvp[i][j]);
+    d.wsp = wvp_split();
     uint32_t done = 0;
     psp_vertex centre_v;
     float centre_cl[4];
