@@ -458,6 +458,14 @@ static int ring_poll_spins(mpeg_ctx *c) {
     return ++c->poll_count > MPEG_POLLS_PER_VBLANK;
 }
 
+/* A title whose player ends a movie when it has read the whole file and the ring is
+ * empty (Peace Walker: RingbufferAvailableSize equal to the packets the ring has, and
+ * any result but NO_DATA from GetAvcAu or GetAtracAu is an error that cancels it). For
+ * it a packet stays held until every stream that carries data has used it, the ring
+ * reads empty only once those streams are drained, and the end answers NO_DATA. */
+static int g_end_by_ring;
+void psp_mpeg_set_end_by_ring(int on) { g_end_by_ring = on; }
+
 /* Free packets.
  *
  * Not simply "all of them". The game reads this as how much of the buffer is
@@ -494,6 +502,14 @@ static uint32_t ring_packets_held(mpeg_ctx *c, uint32_t packets, uint32_t pkt_si
     const uint64_t consumed = c->registered == 1u ? pv
                             : c->registered == 2u ? pa
                             : pv > pa ? pv : pa;
+    if (g_end_by_ring) {
+        const int video = c->es_len != 0, audio = c->aes_len != 0;
+        if (c->es_eof && (!video || c->es_drained) && (!audio || c->aes_drained)) return 0;
+        const uint64_t used = video && audio ? (pv < pa ? pv : pa) : video ? pv : pa;
+        uint64_t n = (c->put_total - used + pkt_size - 1) / pkt_size;
+        if (n == 0) n = 1;
+        return (uint32_t)(n > packets ? packets : n);
+    }
     uint64_t held = (c->put_total - consumed + pkt_size - 1) / pkt_size;
     /* The floor of one packet is for playback, not for the end.
      *
@@ -1618,7 +1634,7 @@ static void hle_GetAvcAu(void) {
          * player and arrives there while it is still asking. */
         if (c && c->es_eof && !c->pic_ready) {
             c->es_drained = 1;
-            psp_ret(SCE_MPEG_ERROR_INVALID_VALUE);
+            psp_ret(g_end_by_ring ? SCE_MPEG_ERROR_NO_DATA : SCE_MPEG_ERROR_INVALID_VALUE);
             return;
         }
         psp_ret(SCE_MPEG_ERROR_NO_DATA);
@@ -1701,7 +1717,11 @@ static void hle_GetAtracAu(void) {
         if (now-last_empty>=1000000000ull) {
             mpeg_trace(MPEG_TRACE_ATRAC_EMPTY,au,c->aes_len,c->aes_pos,c->es_eof);last_empty=now;
         }
-        if (c->es_eof) { c->aes_drained = 1; psp_ret(SCE_MPEG_ERROR_INVALID_VALUE); return; }
+        if (c->es_eof) {
+            c->aes_drained = 1;
+            psp_ret(g_end_by_ring ? SCE_MPEG_ERROR_NO_DATA : SCE_MPEG_ERROR_INVALID_VALUE);
+            return;
+        }
         psp_ret(SCE_MPEG_ERROR_NO_DATA);
         return;
     }

@@ -97,6 +97,8 @@ void psp_mpeg_reset(void);
 /* Host configuration, set before guest execution. -1 restores the legacy
  * environment default. Returns -1 if decoding is requested but unavailable. */
 int psp_mpeg_set_decoding(int enabled);
+/* The title's player takes "whole file read and ring empty" as the end of a movie. */
+void psp_mpeg_set_end_by_ring(int on);
 int psp_mpeg_decoding_available(void);
 /* Whether a late movie picture may be dropped to hold the sound (1), or every
  * picture is handed over (0); -1 restores the PSPRECOMP_MPEG_NODROP default.
