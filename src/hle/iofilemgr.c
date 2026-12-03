@@ -666,6 +666,15 @@ static void write_date(uint32_t at, time_t t, int time_of_day) {
     psp_write32(at + 12, 0);
 }
 
+/* No write bit on the host stands for a read-only file. On Vita stat() gives no
+ * permission bits at all (measured: 040000 and 0100000), so nothing is read-only
+ * there, and a Chstat that makes a file read-only is not kept. */
+#ifdef __vita__
+#  define HOST_READ_ONLY(mode) 0
+#else
+#  define HOST_READ_ONLY(mode) (!((mode) & 0222))
+#endif
+
 /* A Memory Stick file or directory as a PSP on firmware 6.60 stats it
  * (saveprobe steps 105-107, sceIoGetstat and each sceIoDread d_stat alike):
  * mode 0x21FF for a file and 0x11FF for a directory, attr 0x20 and 0x10, a
@@ -681,13 +690,23 @@ static void write_fat_stat(uint32_t out, const struct stat *st) {
     const uint64_t size = dir ? 0 : (uint64_t)st->st_size;
     /* Read-only (sysprobe step 3, after Chstat): mode 0x016D, r-x for all,
      * and attr bit 0x01. The host keeps it as a file with no write bit. */
-    const int ro = !(st->st_mode & 0222);
+    const int ro = HOST_READ_ONLY(st->st_mode);
     psp_write32(out + 0, (dir ? FIO_S_IFDIR : FIO_S_IFREG) | (ro ? 0x016Du : 0x01FFu));
     psp_write32(out + 4, (dir ? FIO_SO_IFDIR : FIO_SO_IFREG) | (ro ? 0x01u : 0));
     psp_write64(out + 8, size);
     write_date(out + 16, st->st_mtime, 1);
     write_date(out + 32, st->st_atime, 0);
     write_date(out + 48, st->st_mtime, 1);
+    static int log = -1;
+    if (log < 0) log = getenv("PSPRECOMP_STAT_LOG") != NULL;
+    if (log) {
+        fprintf(stderr, "stat: host mode %o, guest mode %04X attr %02X size %u,", (unsigned)st->st_mode,
+                psp_read32(out), psp_read32(out + 4), (unsigned)size);
+        for (uint32_t d = 16; d < 64; d += 16)
+            fprintf(stderr, " %04u-%02u-%02u %02u:%02u:%02u", psp_read16(out + d), psp_read16(out + d + 2), psp_read16(out + d + 4),
+                    psp_read16(out + d + 6), psp_read16(out + d + 8), psp_read16(out + d + 10));
+        fprintf(stderr, "\n");
+    }
 }
 #endif
 
@@ -1396,7 +1415,7 @@ static void hle_Remove(void) {
     psp_str(psp_arg(0), guest, sizeof guest);
     map_path(guest, host, sizeof host);
     struct stat st;
-    if (stat(host, &st) == 0 && !STAT_ISDIR(st) && !(st.st_mode & 0222)) {
+    if (stat(host, &st) == 0 && !STAT_ISDIR(st) && HOST_READ_ONLY(st.st_mode)) {
         psp_ret(SCE_ERROR_EACCES);
         io_park();
         return;
@@ -1438,11 +1457,15 @@ static void hle_Chstat(void) {
     if (stat(host, &st) != 0) { psp_ret(IO_ERROR_NOENT); return; }
     const uint32_t in = psp_arg(1), bits = psp_arg(2);
 #ifndef _WIN32
-    int ro = !(st.st_mode & 0222);
+    int ro = HOST_READ_ONLY(st.st_mode);
     if (bits & CST_MODE) ro = !(psp_read32(in + 0) & 0222);
     if (bits & CST_ATTR) ro = (psp_read32(in + 4) & 0x01) != 0;
+#ifdef __vita__
+    (void)ro;       /* st_mode has no permissions to build on: leave them alone */
+#else
     if (bits & (CST_MODE | CST_ATTR))
         chmod(host, ro ? (st.st_mode & 07555) : (st.st_mode | 0200));
+#endif
     if (bits & CST_MT) {
         struct tm tm;
         memset(&tm, 0, sizeof tm);
