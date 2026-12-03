@@ -1487,9 +1487,13 @@ int a_emit(const a_analysis *an, const emit_opts *o) {
     /* Import thunks too: code in another module may call them by address. */
     for (int i = 0; i < an->nimports; i++)
         fprintf(f, "    psp_register(0x%08Xu, psp_import_%08X);\n", an->imports[i], an->imports[i]);
+    /* Discovery can also take a thunk for a function: in the file it is a bare
+     * `jr $ra`. Registered after the thunk it would win, and a call by address
+     * would return without doing anything and without a word. */
     for (int i = 0; i < an->nfuncs; i++)
-        fprintf(f, "    psp_register(0x%08Xu, psp_%s_%08X);\n", an->funcs[i].addr,
-                is_replaced(o, an->funcs[i].addr) ? "replaced" : "func", an->funcs[i].addr);
+        if (!is_import(an, an->funcs[i].addr))
+            fprintf(f, "    psp_register(0x%08Xu, psp_%s_%08X);\n", an->funcs[i].addr,
+                    is_replaced(o, an->funcs[i].addr) ? "replaced" : "func", an->funcs[i].addr);
     /* Interior labels last, so a real function entry always wins a collision. */
     for (int i = 0; i < c.nentries; i++)
         fprintf(f, "    psp_register_label(0x%08Xu, psp_at_%08X);\n",
