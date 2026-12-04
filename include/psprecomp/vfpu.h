@@ -150,6 +150,90 @@ static inline void psp_vmov_i(uint32_t vd, uint32_t vs, int size) {
     for (int i = 0; i < size; i++) t[i] = psp_cpu.v[psp_vreg_at(vs, size, i)];
     for (int i = 0; i < size; i++) psp_cpu.v[psp_vreg_at(vd, size, i)] = t[i];
 }
+void psp_vadd(uint32_t vd, uint32_t vs, uint32_t vt, int size);
+void psp_vsub(uint32_t vd, uint32_t vs, uint32_t vt, int size);
+void psp_vmul(uint32_t vd, uint32_t vs, uint32_t vt, int size);
+void psp_vscl(uint32_t vd, uint32_t vs, uint32_t vt, int size);
+void psp_vcmp(uint32_t cond, uint32_t vs, uint32_t vt, int size);
+#ifndef psp_vfpu_cmp_rec                 /* a build may fix it with -Dpsp_vfpu_cmp_rec=0 */
+extern int psp_vfpu_cmp_rec;
+#endif
+
+/* vfpu.c's vin, vout and sign_of: a denormal operand is a zero; a NaN result is 7F800001
+ * with the sign the operation gives it, a denormal result a zero. */
+static inline uint32_t psp_vbits(float f) { uint32_t b; __builtin_memcpy(&b, &f, 4); return b; }
+static inline float psp_vfloat(uint32_t b) { float f; __builtin_memcpy(&f, &b, 4); return f; }
+static inline float psp_vin(float f) {
+    const uint32_t b = psp_vbits(f);
+    return (b & 0x7F800000u) ? f : psp_vfloat(b & 0x80000000u);
+}
+static inline float psp_vout(float r, uint32_t nan_sign) {
+    const uint32_t b = psp_vbits(r), e = b & 0x7F800000u;
+    if (e == 0x7F800000u) return (b & 0x007FFFFFu) ? psp_vfloat(0x7F800001u | nan_sign) : r;
+    return e ? r : psp_vfloat(b & 0x80000000u);
+}
+static inline uint32_t psp_vsign(float f) { return psp_vbits(f) & 0x80000000u; }
+
+/* vadd, vsub, vmul (BINOP in vfpu.c) and vscl. Every source is read before any lane is written. */
+#define PSP_VBIN_I(name, expr)                                                                   \
+    static inline void psp_##name##_i(uint32_t vd, uint32_t vs, uint32_t vt, int size) {         \
+        if (!psp_vfpu_inline || !psp_vfpu_no_prefix()) { psp_##name(vd, vs, vt, size); return; } \
+        float out[4];                                                                            \
+        for (int i = 0; i < size; i++) {                                                         \
+            const float a = psp_cpu.v[psp_vreg_at(vs, size, i)], b = psp_cpu.v[psp_vreg_at(vt, size, i)]; \
+            out[i] = (expr);                                                                     \
+        }                                                                                        \
+        for (int i = 0; i < size; i++) psp_cpu.v[psp_vreg_at(vd, size, i)] = out[i];             \
+    }
+PSP_VBIN_I(vadd, psp_vout(psp_vin(a) + psp_vin(b), 0))
+PSP_VBIN_I(vsub, psp_vout(psp_vin(a) - psp_vin(b), 0))
+PSP_VBIN_I(vmul, psp_vout(psp_vin(a) * psp_vin(b), psp_vsign(a) ^ psp_vsign(b)))
+#undef PSP_VBIN_I
+static inline void psp_vscl_i(uint32_t vd, uint32_t vs, uint32_t vt, int size) {
+    if (!psp_vfpu_inline || !psp_vfpu_no_prefix()) { psp_vscl(vd, vs, vt, size); return; }
+    const float k = psp_cpu.v[psp_vreg_at(vt, 1, 0)];
+    float out[4];
+    for (int i = 0; i < size; i++) {
+        const float a = psp_cpu.v[psp_vreg_at(vs, size, i)];
+        out[i] = psp_vout(psp_vin(a) * psp_vin(k), psp_vsign(a) ^ psp_vsign(k));
+    }
+    for (int i = 0; i < size; i++) psp_cpu.v[psp_vreg_at(vd, size, i)] = out[i];
+}
+/* vcmp: the condition is a constant, so the compiler keeps one case. */
+static inline void psp_vcmp_i(uint32_t cond, uint32_t vs, uint32_t vt, int size) {
+    if (!psp_vfpu_inline || !psp_vfpu_no_prefix() || psp_vfpu_cmp_rec) { psp_vcmp(cond, vs, vt, size); return; }
+    uint32_t cc = 0;
+    int all = 1, any = 0;
+    for (int i = 0; i < size; i++) {
+        const float a = psp_vin(psp_cpu.v[psp_vreg_at(vs, size, i)]), b = psp_vin(psp_cpu.v[psp_vreg_at(vt, size, i)]);
+        const int a_nan = a != a, a_inf = !a_nan && (a > 3.4028235e38f || a < -3.4028235e38f);
+        int r;
+        switch (cond & 0xF) {
+        case 0:  r = 0; break;
+        case 1:  r = a == b; break;
+        case 2:  r = a < b; break;
+        case 3:  r = a <= b; break;
+        case 4:  r = 1; break;
+        case 5:  r = a != b; break;
+        case 6:  r = a >= b; break;
+        case 7:  r = a > b; break;
+        case 8:  r = a == 0.0f; break;
+        case 9:  r = a_nan; break;
+        case 10: r = a_inf; break;
+        case 11: r = a_nan || a_inf; break;
+        case 12: r = a != 0.0f; break;
+        case 13: r = !a_nan; break;
+        case 14: r = !a_inf; break;
+        default: r = !(a_nan || a_inf); break;
+        }
+        if (r) { cc |= 1u << i; any = 1; } else all = 0;
+    }
+    if (any) cc |= 1u << 4;
+    if (all) cc |= 1u << 5;
+    const uint32_t affected = (1u << 4) | (1u << 5) | ((1u << size) - 1u), before = psp_cpu.vfpu_cc;
+    psp_cpu.vfpu_ctrl[PSP_VFPU_CC] = before;
+    psp_cpu.vfpu_cc = (before & ~affected) | (cc & affected);
+}
 static inline void psp_vdot_i(uint32_t vd, uint32_t vs, uint32_t vt, int size) {
     if (!psp_vfpu_inline || !psp_vfpu_no_prefix()) { psp_vdot(vd, vs, vt, size); return; }
     float a[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, b[4] = { 0.0f, 0.0f, 0.0f, 0.0f };

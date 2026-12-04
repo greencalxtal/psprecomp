@@ -1854,7 +1854,8 @@ typedef struct {
 
 static vcmp_rec g_vcmp[VCMP_RING];
 static uint64_t g_vcmp_n;
-static int      g_vcmp_on;
+int psp_vfpu_cmp_rec;            /* comparisons are being recorded (vfpu.h reads it) */
+#define g_vcmp_on psp_vfpu_cmp_rec
 
 void psp_vfpu_cmp_record(int enable) { g_vcmp_on = enable; }
 

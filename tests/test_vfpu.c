@@ -1046,6 +1046,35 @@ static void test_inline_forms(void) {
                 bad += memcmp(want, psp_cpu.v, sizeof want) != 0;
             }
     CHECK(bad == 0, "vmov or vdot written in differs from the functions %u times", bad);
+    /* The arithmetic and the compare, with the values that have rules of their own. */
+    static const uint32_t odd[] = { 0, 0x80000000u, 1, 0x80000001u, 0x007FFFFFu, 0x00800000u, 0x3F800000u, 0xBF800000u,
+                                    0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00000u, 0x7F800001u, 0x7F7FFFFFu, 0x40490FDBu, 0xC2C80000u };
+    unsigned cmp_bad = 0;
+    for (int k = 0; k < 4000; k++) {
+        for (int i = 0; i < 128; i++) psp_cpu.v[i] = psp_bits_to_f32((k + i) % 3 ? odd[(k * 7 + i * 13) % 16] : (uint32_t)(k * 2654435761u ^ i * 40503u));
+        memcpy(save, psp_cpu.v, sizeof save);
+        const uint32_t vd = (uint32_t)(k * 37) & 127, vs = (uint32_t)(k * 11 + 5) & 127, vt = (uint32_t)(k * 29 + 3) & 127;
+        const int z = 1 + k % 4;
+        float want[128];
+        void (*const fn[4])(uint32_t, uint32_t, uint32_t, int) = { psp_vadd, psp_vsub, psp_vmul, psp_vscl };
+        void (*const in[4])(uint32_t, uint32_t, uint32_t, int) = { psp_vadd_i, psp_vsub_i, psp_vmul_i, psp_vscl_i };
+        for (int f = 0; f < 4; f++) {
+            memcpy(psp_cpu.v, save, sizeof save); fn[f](vd, vs, vt, z); memcpy(want, psp_cpu.v, sizeof want);
+            memcpy(psp_cpu.v, save, sizeof save); in[f](vd, vs, vt, z);
+            bad += memcmp(want, psp_cpu.v, sizeof want) != 0;
+        }
+        for (uint32_t c = 0; c < 16; c++) {
+            memcpy(psp_cpu.v, save, sizeof save);
+            psp_cpu.vfpu_cc = (uint32_t)k * 7u & 63u;
+            psp_vcmp(c, vs, vt, z);
+            const uint32_t cc = psp_cpu.vfpu_cc, keep = psp_cpu.vfpu_ctrl[PSP_VFPU_CC];
+            psp_cpu.vfpu_cc = (uint32_t)k * 7u & 63u;
+            psp_vcmp_i(c, vs, vt, z);
+            cmp_bad += cc != psp_cpu.vfpu_cc || keep != psp_cpu.vfpu_ctrl[PSP_VFPU_CC];
+        }
+    }
+    CHECK(bad == 0, "vadd, vsub, vmul or vscl written in differs %u times", bad);
+    CHECK(cmp_bad == 0, "vcmp written in differs %u times", cmp_bad);
 }
 
 int main(void) {

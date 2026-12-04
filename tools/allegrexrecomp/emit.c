@@ -473,11 +473,11 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
         fprintf(f, "%spsp_sv_q_i(%u, %s + %d);\n", ind, in->vt, rs, in->imm & ~3); return;
 
     case A_VADD:
-        fprintf(f, "%spsp_vadd(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
+        fprintf(f, "%spsp_vadd_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
     case A_VSUB:
-        fprintf(f, "%spsp_vsub(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
+        fprintf(f, "%spsp_vsub_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
     case A_VMUL:
-        fprintf(f, "%spsp_vmul(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
+        fprintf(f, "%spsp_vmul_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
     case A_VDIV:
         fprintf(f, "%spsp_vdiv(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
     case A_VMIN:
@@ -487,9 +487,9 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
     case A_VDOT:
         fprintf(f, "%spsp_vdot_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
     case A_VSCL:
-        fprintf(f, "%spsp_vscl(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
+        fprintf(f, "%spsp_vscl_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
     case A_VCMP:
-        fprintf(f, "%spsp_vcmp(%u, %u, %u, %u);\n", ind, in->vd & 0xF, in->vs, in->vt, in->vsize); return;
+        fprintf(f, "%spsp_vcmp_i(%u, %u, %u, %u);\n", ind, in->vd & 0xF, in->vs, in->vt, in->vsize); return;
 
     /* Prefixes gate the arithmetic above: with one pending, the next vector op
      * traps instead of computing the unprefixed answer. Emitting these is what
