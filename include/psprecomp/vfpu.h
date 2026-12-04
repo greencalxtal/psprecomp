@@ -109,7 +109,9 @@ float psp_vfpu_dot(const float a[4], const float b[4]);
  * with the register numbers worked out by the C compiler (the instruction's operands are
  * constants), and without the trip through the operand prefixes when none is pending; with
  * one pending they call the functions. tests/test_vfpu.c compares them over every register. */
+#ifndef psp_vfpu_inline            /* a build may fix it with -Dpsp_vfpu_inline=1 */
 extern int psp_vfpu_inline;      /* 0: they call the functions, for an A/B in one run */
+#endif
 void psp_lv_q(uint32_t vt, uint32_t addr);
 void psp_sv_q(uint32_t vt, uint32_t addr);
 void psp_lv_s(uint32_t vt, uint32_t addr);
