@@ -348,8 +348,13 @@ typedef struct {
 } psp_xform_state;
 
 /* psp_render_backend.model_caps */
-enum { PSP_MODEL_PLAIN = 1 };           /* skinned vertices too, and only what psp_xform_state's last part
+enum { PSP_MODEL_PLAIN = 1,             /* skinned vertices too, and only what psp_xform_state's last part
                                          * describes: the CPU keeps the rest */
+       PSP_MODEL_TEXGEN = 2 };          /* with PLAIN: the texture matrix (tex_map_mode PSP_TEXMAP_MATRIX, tgen) too,
+                                         * when its q is 1 for every vertex (ge.c checks the matrix). The source is
+                                         * the vertex's coordinates for PSP_TEXPROJ_UV and its (skinned) position
+                                         * otherwise, as ge.c's texgen_uv: u = tex_w * gen[0], v = tex_h * gen[1],
+                                         * with the UV source divided by tex_w and tex_h (1 for 0) first. */
 
 typedef struct {
     const char *name;

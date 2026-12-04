@@ -84,6 +84,7 @@ enum { PROF_DECODE, PROF_APPEND, PROF_PIXEL_STATE, PROF_LIST, PROF_TEXTURE, PROF
        PROF_PRELUDE, PROF_CPU_XFORM, PROF_THROUGH, PROF_AFTER, PROF_M_N };
 static uint64_t g_prof_m[PROF_M_N], g_prof_lists, g_prof_op[256], g_prof_opn[256];
 static uint64_t g_prof_draws[3], g_prof_cpu_why[5], g_prof_kept[8], g_prof_marks, g_prof_px_end;
+static uint64_t g_texgen_src[4], g_texgen_q[3];  /* vertices by source (TEXPROJ), and by q: 1, 0, other */
 static double g_prof_mark_ns;
 static inline uint64_t ge_prof_now(void) {
     if (g_prof_on <= 0) return 0;
@@ -877,6 +878,9 @@ static void dump_interpreter_profile(FILE *out) {
             (unsigned long long)g_prof_cpu_why[0], (unsigned long long)g_prof_cpu_why[1], (unsigned long long)g_prof_cpu_why[2],
             (unsigned long long)g_prof_cpu_why[3], (unsigned long long)g_prof_cpu_why[4],
             (unsigned long long)g_prof_marks, (double)g_prof_marks * g_prof_mark_ns / 1e6);
+    fprintf(out, "    texture matrix vertices by source (position, uv, unit normal, normal): %llu %llu %llu %llu; q 1 %llu, 0 %llu, other %llu\n",
+            (unsigned long long)g_texgen_src[0], (unsigned long long)g_texgen_src[1], (unsigned long long)g_texgen_src[2], (unsigned long long)g_texgen_src[3],
+            (unsigned long long)g_texgen_q[0], (unsigned long long)g_texgen_q[1], (unsigned long long)g_texgen_q[2]);
     fprintf(out, "    kept back because: not plain %llu, patch %llu, morph %llu, texture matrix %llu, shade map %llu, no viewport %llu, depth scale 0 %llu, lights %llu\n",
             (unsigned long long)g_prof_kept[0], (unsigned long long)g_prof_kept[1], (unsigned long long)g_prof_kept[2], (unsigned long long)g_prof_kept[3],
             (unsigned long long)g_prof_kept[4], (unsigned long long)g_prof_kept[5], (unsigned long long)g_prof_kept[6], (unsigned long long)g_prof_kept[7]);
@@ -896,6 +900,7 @@ void psp_ge_profile_reset(void) {
     memset(g_prof, 0, sizeof g_prof); memset(g_prof_m, 0, sizeof g_prof_m);
     memset(g_prof_op, 0, sizeof g_prof_op); memset(g_prof_opn, 0, sizeof g_prof_opn);
     memset(g_prof_draws, 0, sizeof g_prof_draws); memset(g_prof_cpu_why, 0, sizeof g_prof_cpu_why); memset(g_prof_kept, 0, sizeof g_prof_kept); g_prof_marks = 0;
+    memset(g_texgen_src, 0, sizeof g_texgen_src); memset(g_texgen_q, 0, sizeof g_texgen_q);
     memset(g_skin_w, 0, sizeof g_skin_w);
     g_prof_verts = g_prof_batches = g_prof_lists = 0;
     g_wvp_n = g_wvp_same = g_skin_n = g_skin_one = 0;
@@ -3808,6 +3813,7 @@ static uint32_t decode_model_batch(const ge_vlayout *vl, uint32_t first, uint32_
  * mapping (its coordinates come from the normal): the caller keeps that on
  * the other path. */
 int psp_ge_direct = 1;
+int psp_ge_texgen = 1;      /* PSP_MODEL_TEXGEN used (for an A/B) */
 static uint32_t decode_model_gpu(const ge_vlayout *vl, uint32_t n, int want_normal, int weights,
                                  psp_gpu_vertex *out) {
     const uint32_t vtype = vl->vtype;
@@ -3971,6 +3977,7 @@ static int fog_byte(float eye_z) {
  * does not read, so they fall back to the position rather than to nothing. */
 static void texgen_uv(const float model[3], psp_vertex *o) {
     float src[3];
+    g_texgen_src[g_tl.tex_proj_mode & 3]++;
     if (g_tl.tex_proj_mode == PSP_TEXPROJ_UV) {
         src[0] = o->u / (float)(g_ge.tex_w ? g_ge.tex_w : 1);
         src[1] = o->v / (float)(g_ge.tex_h ? g_ge.tex_h : 1);
@@ -3983,6 +3990,7 @@ static void texgen_uv(const float model[3], psp_vertex *o) {
     o->u = gen[0] * (float)g_ge.tex_w;
     o->v = gen[1] * (float)g_ge.tex_h;
     o->tex_q = gen[2];
+    g_texgen_q[gen[2] == 1.0f ? 0 : gen[2] == 0.0f ? 1 : 2]++;
     note_uv(o->u, o->v);
 }
 
@@ -4251,7 +4259,12 @@ static void draw_prim_transformed(uint32_t type, uint32_t count, const ge_vlayou
      * flag the GL backend reads to tell HUD from scene. */
     d.blended = g_mv_src || vl->w_fmt || vl->morph_n > 1;
     const int plain = be->model_caps & PSP_MODEL_PLAIN;
-    const int kept_back = plain ? g_mv_src || vl->morph_n > 1 || g_tl.tex_map_mode != PSP_TEXMAP_UV || !g_tl.vp_set ||
+    /* The texture matrix on the backend: only an affine one (q is 1 whatever the source), since the
+     * backend's coordinates are not divided by q. With the UV source the third coordinate is 0. */
+    const float *tg = g_tl.tgen;
+    const int texgen = (be->model_caps & PSP_MODEL_TEXGEN) && psp_ge_texgen && g_tl.tex_map_mode == PSP_TEXMAP_MATRIX &&
+                       tg[2] == 0.0f && tg[5] == 0.0f && tg[11] == 1.0f && (g_tl.tex_proj_mode == PSP_TEXPROJ_UV || tg[8] == 0.0f);
+    const int kept_back = plain ? g_mv_src || vl->morph_n > 1 || (g_tl.tex_map_mode != PSP_TEXMAP_UV && !texgen) || !g_tl.vp_set ||
                                   g_tl.vp_zs == 0.0f || (d.any_light && !g_li.ok)
                                 : d.blended;
     const int tris = type == PSP_PRIM_TRIANGLES || type == PSP_PRIM_TRIANGLE_STRIP || type == PSP_PRIM_TRIANGLE_FAN;
