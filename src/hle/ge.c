@@ -57,6 +57,7 @@ static uint64_t g_model_verts;      /* vertices handed to the backend's own tran
 /* Work that repeats: matrix products, and skinned vertices by weights used. */
 /* Grows with every command that can change a matrix, a light or a material: while it
  * is the same, so is the work kept from the draw before (wvp_split, light_setup). */
+static uint32_t g_xs_gen = 1;
 static uint32_t g_xf_gen = 1;
 static inline void note_xf_command(uint32_t cmd) {
     if ((cmd >= 0x18 && cmd <= 0x1B) || (cmd >= 0x3A && cmd <= 0x3F) || (cmd >= 0x53 && cmd <= 0x9A)) g_xf_gen++;
@@ -800,7 +801,7 @@ void psp_ge_reset(void) {
     memset(&g_tl, 0, sizeof g_tl);
     memset(g_ge_cmd, 0, sizeof g_ge_cmd);
     g_bone16_ok = 0;
-    g_xf_gen++;
+    g_xf_gen++; g_xs_gen++;
     memset(&g_light_eye_from, 0, sizeof g_light_eye_from);
     g_next_id = g_head_id = 0x00080000u;
 }
@@ -3552,6 +3553,44 @@ static void fan_centre(uint32_t type, uint32_t lead, void *batch, uint32_t n, vo
 
 /* What draw_model receives alongside the vertices: g_tl and the lights in
  * eye space, in the backend's own struct. */
+/* Grows with every command that could change what fill_xform_state writes (tex_w and
+ * tex_h apart): all but the ones listed. */
+static void note_xs_command(uint32_t cmd) {
+    static uint8_t other[256];
+    if (!other[1]) {
+        static const uint8_t list[] = { 0x00, 0x01, 0x02, 0x04, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0E, 0x0F, 0x10, 0x12, 0x13, 0x14,
+            0x1E, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x27, 0x28, 0x48, 0x49, 0x4A, 0x4B, 0x50,
+            0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCF, 0xD0, 0xD3, 0xD4, 0xD5,
+            0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE0, 0xE1, 0xE6, 0xE7, 0xE8, 0xE9 };
+        for (unsigned i = 0; i < sizeof list; i++) other[list[i]] = 1;
+        for (int i = 0xA0; i <= 0xBF; i++) other[i] = 1;
+    }
+    if (!other[cmd & 0xFF]) g_xs_gen++;
+}
+
+/* The last part of psp_xform_state (PSP_MODEL_PLAIN). */
+static void fill_plain_state(psp_xform_state *xs, const ge_vlayout *vl) {
+    const ge_sp (*m)[4] = wvp_split();
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) xs->wvp[i][j] = (float)m[i][j].v;
+    memcpy(xs->bone, g_tl.bone, sizeof xs->bone);
+    xs->skin_n = vl->w_fmt ? vl->w_n : 0;
+    xs->lights = 0;
+    for (int i = 0; i < 4 && g_tl.lighting; i++) {
+        if (!g_tl.light[i].enable) continue;
+        const int k = xs->lights++;
+        for (int c = 0; c < 3; c++) {
+            xs->light_l[k][c] = (float)g_ls.light[i].L[c].v;
+            xs->light_h[k][c] = (float)g_ls.light[i].H[c].v;
+            xs->light_amb[k][c] = g_tl.light[i].amb[c];
+            xs->light_dif[k][c] = g_tl.light[i].dif[c];
+            xs->light_spec[k][c] = g_tl.light[i].kind == PSP_LIGHTKIND_SPECULAR ? g_tl.light[i].spec[c] : 0.0f;
+        }
+    }
+    xs->spec_coef = g_ls.spec_k;
+    xs->light_mode = g_tl.light_mode;
+    xs->amb_fade = g_tl.global_amb_fade;
+}
+
 static void fill_xform_state(psp_xform_state *xs) {
     /* Every member is assigned below; only padding would have been cleared. */
     memcpy(xs->world, g_tl.world, sizeof xs->world);
@@ -3627,7 +3666,7 @@ static void emit_tri_indexed(const psp_render_backend *be, const psp_vertex *v,
  * batches, with the transform state alongside. Profiled from t_start, the
  * start of the draw. */
 static uint32_t decode_model_batch(const ge_vlayout *vl, uint32_t first, uint32_t n,
-                                   int want_normal, psp_model_vertex *mv) {
+                                   int want_normal, int plain, psp_model_vertex *mv) {
     /* One translation for the batch's vertices and one for its
      * indices, in place of two per vertex: the bytes are the same,
      * and a batch the flat map cannot hand over whole (an index off
@@ -3681,6 +3720,7 @@ static uint32_t decode_model_batch(const ge_vlayout *vl, uint32_t first, uint32_
         if (want_normal) read_normal_model_at(vp, a, vtype, vl->norm_off, m->nrm);
         else { m->nrm[0] = m->nrm[1] = 0.0f; m->nrm[2] = 1.0f; }
         read_uv_model_at(ux, vp, a, vtype, vl->tex_off, &m->u, &m->v);
+        if (plain && vl->w_fmt) read_weights(vl, vp, a, m->w);
         /* Shade mapping's coordinates come from here, the transform
          * stays the backend's: a second pass over the same geometry
          * tests for equal depth, and WipEout Pulse's buildings draw
@@ -3692,9 +3732,19 @@ static uint32_t decode_model_batch(const ge_vlayout *vl, uint32_t first, uint32_
 }
 
 static void draw_model_batches(const psp_render_backend *be, uint32_t type, uint32_t count,
-                               const ge_vlayout *vl, int want_normal, uint64_t t_start) {
-    psp_xform_state xs;
-    fill_xform_state(&xs);
+                               const ge_vlayout *vl, int want_normal, int plain, uint64_t t_start) {
+    static psp_xform_state xs;
+    static int made, with_weights;
+    /* Filled again when a command may have changed it, or the weights a vertex has. */
+    const int weights = plain && vl->w_fmt ? vl->w_n : 0;
+    if (!made || !psp_ge_reuse || xs.gen != g_xs_gen || with_weights != weights) {
+        fill_xform_state(&xs);
+        if (plain) fill_plain_state(&xs, vl);
+        if (with_weights != weights && xs.gen == g_xs_gen) g_xs_gen++;      /* what the backend sees has changed */
+        xs.gen = g_xs_gen;
+        made = 1; with_weights = weights;
+    }
+    xs.tex_w = (int)g_ge.tex_w; xs.tex_h = (int)g_ge.tex_h;
     if (g_prof_on > 0) g_prof_m[PROF_XFORM_STATE] += ge_prof_now() - t_start;
     psp_model_vertex mv[GE_VERTEX_BATCH], centre;
     uint32_t done = 0;
@@ -3702,7 +3752,7 @@ static void draw_model_batches(const psp_render_backend *be, uint32_t type, uint
         const uint32_t lead = type == PSP_PRIM_TRIANGLE_FAN && done > 0;
         const uint32_t n = primitive_batch_count(type, count - done + lead) - lead;
         const uint64_t _m0 = ge_prof_now();
-        uint32_t decoded = decode_model_batch(vl, done, n, want_normal, mv);
+        uint32_t decoded = decode_model_batch(vl, done, n, want_normal, plain, mv);
         if (g_tl.fog_enable) g_fog_verts += decoded;
         if (g_tl.lighting)   g_lit_verts += decoded;
         if (decoded) {
@@ -3996,6 +4046,18 @@ static void emit_batch(const psp_render_backend *be, uint32_t type,
     }
 }
 
+void psp_ge_emit(const psp_render_backend *be, int prim, psp_vertex *v, float (*clip)[4], int n) {
+    for (int i = 0; i < n; i++) {
+        float sx = 0, sy = 0, sz = 0;
+        v[i].x = v[i].y = 0;
+        if (clip[i][3] > 1e-6f) clip_to_screen(clip[i], &sx, &sy, &sz, &v[i].x, &v[i].y);
+        v[i].precise_x = sx; v[i].precise_y = sy; v[i].precise = 1;
+        v[i].z = sz;
+        v[i].inv_w = clip[i][3] > 1e-6f ? 1.0f / clip[i][3] : 1.0f;
+    }
+    emit_batch(be, (uint32_t)prim, v, clip, (uint32_t)n);
+}
+
 static void draw_prim_transformed(uint32_t type, uint32_t count, const ge_vlayout *vl) {
     psp_vertex v[GE_VERTEX_BATCH];
     float      cl[GE_VERTEX_BATCH][4];
@@ -4020,10 +4082,14 @@ static void draw_prim_transformed(uint32_t type, uint32_t count, const ge_vlayou
      * lines and sprites stay here), and not screen-space projections, whose
      * flag the GL backend reads to tell HUD from scene. */
     d.blended = g_mv_src || vl->w_fmt || vl->morph_n > 1;
-    if (be->draw_model && be->model_ok && !d.screen_space && !d.blended &&
+    const int plain = be->model_caps & PSP_MODEL_PLAIN;
+    const int kept_back = plain ? g_mv_src || vl->morph_n > 1 || g_tl.tex_map_mode != PSP_TEXMAP_UV || !g_tl.vp_set ||
+                                  g_tl.vp_zs == 0.0f || (d.any_light && !g_li.ok)
+                                : d.blended;
+    if (be->draw_model && be->model_ok && !d.screen_space && !kept_back &&
         (type == PSP_PRIM_TRIANGLES || type == PSP_PRIM_TRIANGLE_STRIP ||
          type == PSP_PRIM_TRIANGLE_FAN) && be->model_ok()) {
-        draw_model_batches(be, type, count, vl, d.want_normal, _x0);
+        draw_model_batches(be, type, count, vl, d.want_normal, plain, _x0);
         return;
     }
 
@@ -5500,6 +5566,7 @@ static void run_list_body(ge_queue *q) {
         g_ge.commands++;
         g_ge_cmd[cmd] = word;
         note_xf_command(cmd);
+        note_xs_command(cmd);
         g_ge_t += GE_COMMAND_UNITS;
 
         switch (cmd) {
@@ -5973,7 +6040,7 @@ void psp_ge_sync_backend(void) {
 void psp_ge_state_load(const void *buf) {
     memcpy(&g_tl, buf, sizeof g_tl);
     g_bone16_ok = 0;
-    g_xf_gen++;
+    g_xf_gen++; g_xs_gen++;
     memcpy(&g_ge, (const uint8_t *)buf + sizeof g_tl, sizeof g_ge);
     /* The counters travel with the registers because they share a struct;
      * a replay should report what *it* drew, not what the capture did. */
@@ -5996,7 +6063,7 @@ static int ge_load(psp_state_reader *r, char *why, size_t size) {
     }
     /* Caches of the registers, rebuilt from them as needed. */
     g_bone16_ok = 0;
-    g_xf_gen++;
+    g_xf_gen++; g_xs_gen++;
     memset(&g_light_eye_from, 0, sizeof g_light_eye_from);
     g_backend_stale = 1;
     return 0;

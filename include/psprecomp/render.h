@@ -287,6 +287,7 @@ typedef struct {
     float    nrm[3];
     uint32_t rgba;
     float    u, v;
+    float    w[8];              /* bone weights, the first xs->skin_n; PSP_MODEL_PLAIN only */
 } psp_model_vertex;
 
 /* The lighting and texture-mapping codes psp_xform_state carries, as the
@@ -323,7 +324,22 @@ typedef struct {
     int   depth_clamp, cull_enable, cull_ccw;
     int   tex_map_mode, tex_proj_mode;
     int   tex_w, tex_h;
+    /* What follows is for a backend with PSP_MODEL_PLAIN, which needs no more than this,
+     * the viewport, the fog, the cull and the material: */
+    uint32_t gen;                       /* the same number: nothing above or below has changed but tex_w and tex_h */
+    float wvp[4][4];                    /* clip[i] = wvp[i] . (pos, 1) */
+    int   skin_n;                       /* weights a vertex, 0 for none; bones as the GE's 4x3 */
+    float bone[8 * 12];
+    int   lights;                       /* on; directional, with or without specular */
+    float light_l[4][3], light_h[4][3]; /* world space, unit: N . L and N . H */
+    float light_amb[4][3], light_dif[4][3], light_spec[4][3];   /* zero specular for a light without */
+    float spec_coef;                    /* cut to 5 bits, as ge_pow takes it */
+    int   light_mode, amb_fade;         /* separate specular; 255 - the global ambient's alpha */
 } psp_xform_state;
+
+/* psp_render_backend.model_caps */
+enum { PSP_MODEL_PLAIN = 1 };           /* skinned vertices too, and only what psp_xform_state's last part
+                                         * describes: the CPU keeps the rest */
 
 typedef struct {
     const char *name;
@@ -383,6 +399,7 @@ typedef struct {
     int  (*model_ok)(void);
     void (*draw_model)(int prim, const psp_model_vertex *v, int count,
                        const psp_xform_state *xs);
+    int  model_caps;
 
     /* Optional placement metadata, supplied before every draw (including
      * through/clear and immediate draws). The projected viewport rectangle
@@ -496,6 +513,10 @@ const char *psp_render_backend_name(size_t i);
 
 /* The active backend. Never NULL � defaults to software. */
 const psp_render_backend *psp_render_current(void);
+
+/* For a backend that works out draw_model's vertices on the CPU: the clip, cull and
+ * projection of the interpreter, then be->draw. v holds colour, fog, u and v. */
+void psp_ge_emit(const psp_render_backend *be, int prim, psp_vertex *v, float (*clip)[4], int n);
 
 /* Backends provided by the runtime. */
 extern const psp_render_backend psp_render_software;
