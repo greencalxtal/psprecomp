@@ -432,7 +432,9 @@ static void call_entry(int i, uint32_t nid) {
         }
     }
     const uint64_t work_begin = g_host_work && g_call_depth == 1 ? psp_os_mono_ns() : 0;
+    const uint32_t was = psp_sched_set_hle(nid);
     g_fn[i]();
+    psp_sched_set_hle(was);
     if (work_begin && g_host_work)
         g_host_work(nid, psp_os_mono_ns() - work_begin);
     if (logged)

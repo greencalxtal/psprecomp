@@ -281,6 +281,11 @@ int  psp_sched_lost_wake(int kick);
 /* Introspection, for the boot report. */
 int      psp_sched_live(void);
 int      psp_sched_host_threads(uint32_t *uid, int *host_id, int max);
+/* For a sampling profiler: the slot holding the turn (-1 none), and a slot's uid. */
+extern volatile int psp_sched_running;
+extern volatile uint32_t psp_sched_hle[];
+uint32_t psp_sched_set_hle(uint32_t nid);   /* this thread's firmware call now; answers the one before */
+uint32_t psp_sched_slot_uid(int slot);
 uint32_t psp_sched_current(void);
 
 /* Run `fn` on the host thread of thread `uid`, which is parked waiting for its

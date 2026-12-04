@@ -4944,6 +4944,7 @@ static void run_list_body(ge_queue *q);
 /* Set while a list is being walked. No guest code runs inside a walk, since
  * handlers run from the timeline, but a walk is never started inside one. */
 static int g_ge_walking;
+int psp_ge_walking(void) { return g_ge_walking; }   /* for a sampling profiler */
 /* Set while the timeline applies events, calling handlers as it reaches
  * them. A handler is guest code and may call back into sceGe. A list it
  * enqueues or releases is walked at once. The timeline it would start is left

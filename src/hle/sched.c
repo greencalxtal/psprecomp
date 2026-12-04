@@ -93,6 +93,8 @@ static int             g_slot_hi = 1;
 static psp_os_mutex g_lock = PSP_OS_MUTEX_INIT;
 static psp_os_cond  g_turn = PSP_OS_COND_INIT;
 static int             g_running = MAIN_SLOT;
+/* g_running, readable without the lock by a sampling profiler (stale by a switch at most). */
+volatile int psp_sched_running = MAIN_SLOT;
 static void          (*g_end_hook)(uint32_t uid, uint32_t status);
 static void          (*g_thread_hook)(void);
 static void          (*g_expire_hook)(uint32_t uid);
@@ -203,7 +205,7 @@ void psp_sched_reset(void) {
     g_slot[MAIN_SLOT].host_id  = psp_os_thread_self_id();
     g_rq_seq     = 0;
     g_slot_hi    = MAIN_SLOT + 1;
-    g_running    = MAIN_SLOT;
+    g_running    = MAIN_SLOT; psp_sched_running = MAIN_SLOT;
     psp_os_unlock(&g_lock);
 }
 
@@ -312,7 +314,7 @@ static void give_token_locked(int to, uint64_t stopped) {
         charge_locked(g_running, stopped);
         if (to >= 0) g_slot[to].run_since = psp_clock_peek();
     }
-    g_running = to;
+    g_running = to; psp_sched_running = to;
 }
 
 /* ---- handing the token over ------------------------------------------------
@@ -1306,7 +1308,7 @@ int psp_sched_drain(int timeout_s) {
          * context was waiting here when it was saved. */
         if (g_token_restored) {
             g_token_restored = 0;
-            g_running = g_restored_running;
+            g_running = g_restored_running; psp_sched_running = g_running;
             psp_os_cond_broadcast(&g_turn);
         } else {
             g_slot[MAIN_SLOT].ctx   = psp_cpu;
@@ -1403,6 +1405,21 @@ int psp_sched_lost_wake(int kick) {
     if (kick && asleep > 0) psp_os_cond_broadcast(&g_turn);
     psp_os_unlock(&g_lock);
     return asleep;
+}
+
+/* Each slot's firmware call in progress (0 none), for a sampling profiler: a thread asleep in a
+ * call keeps its own, and the one running is psp_sched_hle[psp_sched_running]. */
+volatile uint32_t psp_sched_hle[MAX_SCHED_THREADS];
+uint32_t psp_sched_set_hle(uint32_t nid) {
+    if (g_self < 0 || g_self >= MAX_SCHED_THREADS) return 0;
+    const uint32_t was = psp_sched_hle[g_self];
+    psp_sched_hle[g_self] = nid;
+    return was;
+}
+
+/* The uid of a slot, for psp_sched_running; 0xFFFFFFFF for none. */
+uint32_t psp_sched_slot_uid(int slot) {
+    return slot >= 0 && slot < MAX_SCHED_THREADS && g_slot[slot].used ? g_slot[slot].uid : 0xFFFFFFFFu;
 }
 
 /* The live guest threads: their uid and host thread id, at most max. */
@@ -1774,7 +1791,7 @@ static int start_hosts(int adopt, psp_os_thread self, char *why, size_t size) {
 static int sched_load(char *why, size_t size) {
     /* Nobody runs until the main context drains: the boot finishes first. */
     g_restored_running = g_running;
-    g_running = -1;
+    g_running = -1; psp_sched_running = -1;
     forget_hosts();
     psp_os_thread none;
     memset(&none, 0, sizeof none);
