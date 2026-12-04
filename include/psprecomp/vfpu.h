@@ -103,6 +103,60 @@ void psp_vcolor(uint32_t vd, uint32_t vs, int fmt, int size);
  * different second operand, which is how the hardware builds them too. */
 float psp_vfpu_dot(const float a[4], const float b[4]);
 
+/* ---- the simple cases, written into the game's code (emit.c) ---------------------------
+ *
+ * The same as psp_lv_q, psp_sv_q, psp_lv_s, psp_sv_s, vmov (psp_vunary) and psp_vdot, but
+ * with the register numbers worked out by the C compiler (the instruction's operands are
+ * constants), and without the trip through the operand prefixes when none is pending; with
+ * one pending they call the functions. tests/test_vfpu.c compares them over every register. */
+extern int psp_vfpu_inline;      /* 0: they call the functions, for an A/B in one run */
+void psp_lv_q(uint32_t vt, uint32_t addr);
+void psp_sv_q(uint32_t vt, uint32_t addr);
+void psp_lv_s(uint32_t vt, uint32_t addr);
+void psp_sv_s(uint32_t vt, uint32_t addr);
+void psp_vdot(uint32_t vd, uint32_t vs, uint32_t vt, int size);
+void psp_vunary(int op, uint32_t vd, uint32_t vs, int size);
+void psp_vfpu_note_dot(uint32_t vd, uint32_t vs, uint32_t vt, const float *sv, const float *tv, float result);
+
+/* Lane i of vreg read as a vector of `size` lanes: psp_vfpu_regs's numbers. */
+static inline int psp_vreg_at(uint32_t vreg, int size, int i) {
+    const int mtx = (int)((vreg >> 2) & 7), col = (int)(vreg & 3);
+    const int transpose = size == 1 ? 0 : (int)((vreg >> 5) & 1);
+    const int row = size == 1 ? (int)((vreg >> 5) & 3) : size == 3 ? (int)((vreg >> 6) & 1) : (int)((vreg >> 5) & 2);
+    const int step = (row + i) & 3;
+    return transpose ? mtx * 4 + step * 32 + col : mtx * 4 + col * 32 + step;
+}
+static inline int psp_vfpu_no_prefix(void) {
+    return psp_cpu.vfpu_ctrl[PSP_VFPU_PFXS] == 0xE4u && psp_cpu.vfpu_ctrl[PSP_VFPU_PFXT] == 0xE4u &&
+           psp_cpu.vfpu_ctrl[PSP_VFPU_PFXD] == 0u;
+}
+static inline void psp_lv_q_i(uint32_t vt, uint32_t addr) {
+    if (!psp_vfpu_inline) { psp_lv_q(vt, addr); return; }
+    addr &= ~15u;
+    for (int i = 0; i < 4; i++) psp_cpu.v[psp_vreg_at(vt, 4, i)] = psp_read_f32(addr + (uint32_t)i * 4);
+}
+static inline void psp_sv_q_i(uint32_t vt, uint32_t addr) {
+    if (!psp_vfpu_inline) { psp_sv_q(vt, addr); return; }
+    addr &= ~15u;
+    for (int i = 0; i < 4; i++) psp_write_f32(addr + (uint32_t)i * 4, psp_cpu.v[psp_vreg_at(vt, 4, i)]);
+}
+static inline void psp_lv_s_i(uint32_t vt, uint32_t addr) { if (!psp_vfpu_inline) { psp_lv_s(vt, addr); return; } psp_cpu.v[psp_vreg_at(vt, 1, 0)] = psp_read_f32(addr & ~3u); }
+static inline void psp_sv_s_i(uint32_t vt, uint32_t addr) { if (!psp_vfpu_inline) { psp_sv_s(vt, addr); return; } psp_write_f32(addr & ~3u, psp_cpu.v[psp_vreg_at(vt, 1, 0)]); }
+static inline void psp_vmov_i(uint32_t vd, uint32_t vs, int size) {
+    if (!psp_vfpu_inline || !psp_vfpu_no_prefix()) { psp_vunary(0 /* PSP_VU_MOV */, vd, vs, size); return; }
+    float t[4];
+    for (int i = 0; i < size; i++) t[i] = psp_cpu.v[psp_vreg_at(vs, size, i)];
+    for (int i = 0; i < size; i++) psp_cpu.v[psp_vreg_at(vd, size, i)] = t[i];
+}
+static inline void psp_vdot_i(uint32_t vd, uint32_t vs, uint32_t vt, int size) {
+    if (!psp_vfpu_inline || !psp_vfpu_no_prefix()) { psp_vdot(vd, vs, vt, size); return; }
+    float a[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, b[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int i = 0; i < size; i++) { a[i] = psp_cpu.v[psp_vreg_at(vs, size, i)]; b[i] = psp_cpu.v[psp_vreg_at(vt, size, i)]; }
+    const float r = psp_vfpu_dot(a, b);
+    psp_cpu.v[psp_vreg_at(vd, 1, 0)] = r;
+    psp_vfpu_note_dot(vd, vs, vt, a, b, r);
+}
+
 /* The VFPU control registers, as mfvc/mtvc address them: 0..2 are the three
  * operand prefixes, 3 is the condition-code register, and the rest are the
  * revision and the random-number state. All of them are per-thread state in

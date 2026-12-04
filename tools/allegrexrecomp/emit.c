@@ -464,13 +464,13 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
         fprintf(f, "%spsp_svr_q(%u, %s + %d);\n", ind, in->vt, rs, in->imm & ~3); return;
 
     case A_LV_S:
-        fprintf(f, "%spsp_lv_s(%u, %s + %d);\n", ind, in->vt, rs, in->imm & ~3); return;
+        fprintf(f, "%spsp_lv_s_i(%u, %s + %d);\n", ind, in->vt, rs, in->imm & ~3); return;
     case A_LV_Q:
-        fprintf(f, "%spsp_lv_q(%u, %s + %d);\n", ind, in->vt, rs, in->imm & ~3); return;
+        fprintf(f, "%spsp_lv_q_i(%u, %s + %d);\n", ind, in->vt, rs, in->imm & ~3); return;
     case A_SV_S:
-        fprintf(f, "%spsp_sv_s(%u, %s + %d);\n", ind, in->vt, rs, in->imm & ~3); return;
+        fprintf(f, "%spsp_sv_s_i(%u, %s + %d);\n", ind, in->vt, rs, in->imm & ~3); return;
     case A_SV_Q:
-        fprintf(f, "%spsp_sv_q(%u, %s + %d);\n", ind, in->vt, rs, in->imm & ~3); return;
+        fprintf(f, "%spsp_sv_q_i(%u, %s + %d);\n", ind, in->vt, rs, in->imm & ~3); return;
 
     case A_VADD:
         fprintf(f, "%spsp_vadd(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
@@ -485,7 +485,7 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
     case A_VMAX:
         fprintf(f, "%spsp_vmax(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
     case A_VDOT:
-        fprintf(f, "%spsp_vdot(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
+        fprintf(f, "%spsp_vdot_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
     case A_VSCL:
         fprintf(f, "%spsp_vscl(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
     case A_VCMP:
@@ -524,6 +524,10 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
         };
         for (size_t k = 0; k < sizeof U / sizeof U[0]; k++) {
             if (U[k].op != in->op) continue;
+            if (in->op == A_VMOV) {             /* written in: psp_vmov_i (vfpu.h) */
+                fprintf(f, "%spsp_vmov_i(%u, %u, %u);\n", ind, in->vd, in->vs, in->vsize);
+                return;
+            }
             fprintf(f, "%spsp_vunary(%s, %u, %u, %u);\n",
                     ind, U[k].sel, in->vd, in->vs, in->vsize);
             return;

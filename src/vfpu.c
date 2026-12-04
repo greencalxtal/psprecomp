@@ -34,6 +34,7 @@ static uint64_t g_traps;
  * and hardware prints 0.000000 for the third lane where a strict comparison
  * leaves -0.000000. The [-1,1] clamp on the next line of the same test keeps
  * -0.0, which is the check that this is about the bound and not about zero. */
+int psp_vfpu_inline = 1;
 static float sat0(float v) { return v <= 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
 static float sat1(float v) { return v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : v); }
 

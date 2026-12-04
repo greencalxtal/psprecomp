@@ -1016,7 +1016,40 @@ static void test_control_state(void) {
     psp_vfpu_reset();
 }
 
+/* The written-in forms against the functions, over every register, size and lane. */
+static void test_inline_forms(void) {
+    unsigned bad = 0;
+    for (uint32_t v = 0; v < 128; v++)
+        for (int z = 1; z <= 4; z++) {
+            int r[4];
+            const int n = psp_vfpu_regs(v, z, r);
+            for (int i = 0; i < n; i++) bad += psp_vreg_at(v, z, i) != r[i];
+        }
+    CHECK(bad == 0, "psp_vreg_at differs from psp_vfpu_regs %u times", bad);
+    float save[128];
+    for (uint32_t vd = 0; vd < 128; vd += 3)
+        for (uint32_t vs = 0; vs < 128; vs += 5)
+            for (int z = 1; z <= 4; z++) {
+                for (int i = 0; i < 128; i++) psp_cpu.v[i] = (float)(i * 7 % 23) - 11.5f + (float)i / 64.0f;
+                memcpy(save, psp_cpu.v, sizeof save);
+                psp_vunary(PSP_VU_MOV, vd, vs, z);
+                float want[128];
+                memcpy(want, psp_cpu.v, sizeof want);
+                memcpy(psp_cpu.v, save, sizeof save);
+                psp_vmov_i(vd, vs, z);
+                bad += memcmp(want, psp_cpu.v, sizeof want) != 0;
+                memcpy(psp_cpu.v, save, sizeof save);
+                psp_vdot(vd, vs, (vs * 7 + 3) & 127, z);
+                memcpy(want, psp_cpu.v, sizeof want);
+                memcpy(psp_cpu.v, save, sizeof save);
+                psp_vdot_i(vd, vs, (vs * 7 + 3) & 127, z);
+                bad += memcmp(want, psp_cpu.v, sizeof want) != 0;
+            }
+    CHECK(bad == 0, "vmov or vdot written in differs from the functions %u times", bad);
+}
+
 int main(void) {
+    test_inline_forms();
     if (psp_mem_init() != 0) { printf("memory init failed\n"); return 1; }
     test_control_state();
     psp_cpu_reset();
