@@ -49,6 +49,11 @@
 #if defined(__x86_64__) || defined(__i386__)
 #include <x86intrin.h>
 #define GE_PROF_TSC() __rdtsc()
+#elif defined(__vita__)
+/* Microseconds, the process clock: a mark costs a system call, so on the Vita the profile
+ * is coarse (PSPRECOMP_GE_PROFILE=2): per draw, not per vertex or per command. */
+#include <psp2/kernel/processmgr.h>
+#define GE_PROF_TSC() ((uint64_t)sceKernelGetProcessTimeWide())
 #else
 #define GE_PROF_TSC() ((uint64_t)0)
 #endif
@@ -75,10 +80,12 @@ enum { PROF_DECODE, PROF_APPEND, PROF_PIXEL_STATE, PROF_LIST, PROF_TEXTURE, PROF
        PROF_PRELUDE, PROF_M_N };
 static uint64_t g_prof_m[PROF_M_N], g_prof_lists, g_prof_op[256], g_prof_opn[256];
 static inline uint64_t ge_prof_now(void) { return g_prof_on > 0 ? GE_PROF_TSC() : 0; }
+/* Per vertex: only the fine profile (PSPRECOMP_GE_PROFILE=1). */
+static inline uint64_t ge_prof_fine(void) { return g_prof_on == 1 ? GE_PROF_TSC() : 0; }
 static uint64_t ge_prof_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static void ge_prof_init(void) {
     const char *e = getenv("PSPRECOMP_GE_PROFILE");
-    g_prof_on = (e && *e && *e != '0') ? 1 : 0;
+    g_prof_on = (e && *e && *e != '0') ? (*e == '2' ? 2 : 1) : 0;
     if (g_prof_on) { g_prof_tsc0 = GE_PROF_TSC(); g_prof_ns0 = ge_prof_ns(); }
 }
 
@@ -3555,10 +3562,18 @@ static void fan_centre(uint32_t type, uint32_t lead, void *batch, uint32_t n, vo
  * eye space, in the backend's own struct. */
 /* Grows with every command that could change what fill_xform_state writes (tex_w and
  * tex_h apart): all but the ones listed. */
+static int matrix_data(uint32_t cmd) {
+    return cmd == 0x3B || cmd == 0x3D || cmd == 0x3F || cmd == 0x2B || cmd == 0x41;
+}
+/* A matrix element written: the counters grow only if it changed (the bits). */
+static void matrix_element(float *at, float v) {
+    if (__builtin_memcmp(at, &v, sizeof v)) { *at = v; g_xf_gen++; g_xs_gen++; }
+}
 static void note_xs_command(uint32_t cmd) {
     static uint8_t other[256];
     if (!other[1]) {
-        static const uint8_t list[] = { 0x00, 0x01, 0x02, 0x04, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0E, 0x0F, 0x10, 0x12, 0x13, 0x14,
+        static const uint8_t list[] = { 0x2A, 0x3A, 0x3C, 0x3E, 0x40,   /* a matrix's element number: no state */
+            0x00, 0x01, 0x02, 0x04, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0E, 0x0F, 0x10, 0x12, 0x13, 0x14,
             0x1E, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x27, 0x28, 0x48, 0x49, 0x4A, 0x4B, 0x50,
             0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCF, 0xD0, 0xD3, 0xD4, 0xD5,
             0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE0, 0xE1, 0xE6, 0xE7, 0xE8, 0xE9 };
@@ -3570,11 +3585,29 @@ static void note_xs_command(uint32_t cmd) {
 
 /* The last part of psp_xform_state (PSP_MODEL_PLAIN). */
 static void fill_plain_state(psp_xform_state *xs, const ge_vlayout *vl) {
-    const ge_sp (*m)[4] = wvp_split();
-    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) xs->wvp[i][j] = (float)m[i][j].v;
+    /* Projection times view times world in plain floats: the GPU's arithmetic is that, and the
+     * GE's exact product (ge_wvp) costs about 40 us on the Vita for each new world matrix. */
+    float pv[4][4];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            float a = 0;
+            for (int k = 0; k < 4; k++) a += g_tl.proj[4 * k + i] * (k < 3 ? g_tl.view[3 * j + k] : (float)(j == 3));
+            pv[i][j] = a;
+        }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            float a = 0;
+            for (int k = 0; k < 4; k++) a += pv[i][k] * (k < 3 ? g_tl.world[3 * j + k] : (float)(j == 3));
+            xs->wvp[i][j] = a;
+        }
     memcpy(xs->bone, g_tl.bone, sizeof xs->bone);
     xs->skin_n = vl->w_fmt ? vl->w_n : 0;
     xs->lights = 0;
+    /* Lights not on are zero: nothing reads them, but a state is then the same bytes whenever it
+     * is the same state (PSPRECOMP_GE_CHECK compares them). */
+    memset(xs->light_l, 0, sizeof xs->light_l); memset(xs->light_h, 0, sizeof xs->light_h);
+    memset(xs->light_amb, 0, sizeof xs->light_amb); memset(xs->light_dif, 0, sizeof xs->light_dif);
+    memset(xs->light_spec, 0, sizeof xs->light_spec);
     for (int i = 0; i < 4 && g_tl.lighting; i++) {
         if (!g_tl.light[i].enable) continue;
         const int k = xs->lights++;
@@ -3737,6 +3770,14 @@ static void draw_model_batches(const psp_render_backend *be, uint32_t type, uint
     static int made, with_weights;
     /* Filled again when a command may have changed it, or the weights a vertex has. */
     const int weights = plain && vl->w_fmt ? vl->w_n : 0;
+    if (made && psp_ge_reuse && xs.gen == g_xs_gen && with_weights == weights && ge_check()) {
+        static psp_xform_state fresh;
+        memset(&fresh, 0, sizeof fresh);
+        fill_xform_state(&fresh);
+        if (plain) fill_plain_state(&fresh, vl);
+        fresh.gen = xs.gen; fresh.tex_w = xs.tex_w; fresh.tex_h = xs.tex_h;
+        g_check_n++; g_check_bad += memcmp(&fresh, &xs, sizeof xs) != 0;
+    }
     if (!made || !psp_ge_reuse || xs.gen != g_xs_gen || with_weights != weights) {
         fill_xform_state(&xs);
         if (plain) fill_plain_state(&xs, vl);
@@ -3851,7 +3892,7 @@ static int decode_xform_vertex(const xform_draw *d, uint32_t i, psp_vertex *o, f
     const ge_vlayout *vl = d->vl;
     const uint32_t vtype = g_ge.vtype;
     float model[3];
-    const uint64_t _p0 = ge_prof_now();
+    const uint64_t _p0 = ge_prof_fine();
     /* A skinned, morphed or tessellated vertex arrives whole in mv;
      * a plain one is read field by field below, as before. */
     ge_mvert mv;
@@ -3870,7 +3911,7 @@ static int decode_xform_vertex(const xform_draw *d, uint32_t i, psp_vertex *o, f
             if (!read_pos_model_at(vp, a, vtype, vl->pos_off, model)) return 0;
         }
     }
-    const uint64_t _p1 = ge_prof_now();
+    const uint64_t _p1 = ge_prof_fine();
     if (g_prof_on > 0 && !g_mv_src) {
         /* Direct mapped by address: a lower bound of what repeats. */
         static struct { uint32_t a, gen, bone, vtype; } seen[1 << 16];
@@ -3898,7 +3939,7 @@ static int decode_xform_vertex(const xform_draw *d, uint32_t i, psp_vertex *o, f
         ge_clip_sp(d->wsp, model, long_way);
         g_check_n++; g_check_bad += memcmp(long_way, clip, sizeof long_way) != 0;
     }
-    const uint64_t _p2 = ge_prof_now();
+    const uint64_t _p2 = ge_prof_fine();
 
     o->screen_space = d->screen_space;
     o->spec = 0; o->spec_set = 0;
@@ -3920,7 +3961,7 @@ static int decode_xform_vertex(const xform_draw *d, uint32_t i, psp_vertex *o, f
         light_vertex(model, nm, &o->rgba, o);
         g_lit_verts++;
     }
-    const uint64_t _p3 = ge_prof_now();
+    const uint64_t _p3 = ge_prof_fine();
     note_colour(o->rgba);
     if (d->blended) { o->u = mv.u; o->v = mv.v; }
     else read_uv_model_at(uv_xform_now(), vp, a, vtype, vl->tex_off, &o->u, &o->v);
@@ -3934,7 +3975,7 @@ static int decode_xform_vertex(const xform_draw *d, uint32_t i, psp_vertex *o, f
     }
     if (g_tl.tex_map_mode == PSP_TEXMAP_MATRIX) texgen_uv(model, o);
 
-    const uint64_t _p4 = ge_prof_now();
+    const uint64_t _p4 = ge_prof_fine();
     float sx, sy, sz;
     /* Onto the 1/16 grid, as screen_axis_fx16 explains. */
     if (clip[3] > 1e-6f) {
@@ -3959,8 +4000,8 @@ static int decode_xform_vertex(const xform_draw *d, uint32_t i, psp_vertex *o, f
     o->z = sz;
     o->inv_w = clip[3] > 1e-6f ? 1.0f / clip[3] : 1.0f;
     if (clip[3] > 1e-6f) note_screen_bbox(sx, sy);
-    if (g_prof_on > 0) {
-        const uint64_t _p5 = ge_prof_now();
+    if (g_prof_on == 1) {
+        const uint64_t _p5 = ge_prof_fine();
         g_prof[0] += _p1 - _p0; g_prof[1] += _p2 - _p1; g_prof[2] += _p3 - _p2;
         g_prof[3] += _p4 - _p3; g_prof[4] += _p5 - _p4; g_prof_verts++;
     }
@@ -5111,14 +5152,14 @@ static void set_register(uint32_t cmd, uint32_t arg) {
         if (drawlog_aux()) fprintf(stderr, "mtx: WORLD DATA  arg=%06X -> [%d] = %.2f\n",
                                     arg, g_tl.world_n, ge_float(arg));
         if (g_tl.world_n < 12) {
-            g_tl.world[g_tl.world_n++] = ge_float(arg);
+            matrix_element(&g_tl.world[g_tl.world_n++], ge_float(arg));
             if (g_tl.world_n == 12) view_log_note_world();
         }
         g_tl.world_words++;
         break;
     case GE_VIEWMATRIXDATA:
         if (g_tl.view_n < 12) {
-            g_tl.view[g_tl.view_n++] = ge_float(arg);
+            matrix_element(&g_tl.view[g_tl.view_n++], ge_float(arg));
             /* The twelfth word completes an upload. Noted here and not at
              * the frame boundary: the HUD draws last and sets a view of
              * its own, so by drain time the scene's matrix is gone. */
@@ -5127,12 +5168,16 @@ static void set_register(uint32_t cmd, uint32_t arg) {
         g_tl.view_words++;
         break;
     case GE_PROJMATRIXDATA:
-        if (g_tl.proj_n < 16) g_tl.proj[g_tl.proj_n++] = ge_float(arg);
+        if (g_tl.proj_n < 16) matrix_element(&g_tl.proj[g_tl.proj_n++], ge_float(arg));
         g_tl.proj_words++;
         break;
     case GE_BONEMATRIXNUMBER: g_tl.bone_n = (int)(arg & 0x7F); break;
     case GE_BONEMATRIXDATA:
-        if (g_tl.bone_n < 8 * 12) { g_tl.bone[g_tl.bone_n++] = ge_float(arg); g_bone16_ok = 0; g_bone_gen++; }
+        if (g_tl.bone_n < 8 * 12) {
+            const float v = ge_float(arg);
+            if (__builtin_memcmp(&g_tl.bone[g_tl.bone_n], &v, sizeof v)) { g_bone16_ok = 0; g_bone_gen++; }
+            matrix_element(&g_tl.bone[g_tl.bone_n++], v);
+        }
         break;
     case GE_MORPHWEIGHT0:     case GE_MORPHWEIGHT0 + 1: case GE_MORPHWEIGHT0 + 2:
     case GE_MORPHWEIGHT0 + 3: case GE_MORPHWEIGHT0 + 4: case GE_MORPHWEIGHT0 + 5:
@@ -5266,7 +5311,7 @@ static void set_register(uint32_t cmd, uint32_t arg) {
         break;
     case GE_TGENMATRIXNUMBER: g_tl.tgen_n = (int)(arg & 0xF); break;
     case GE_TGENMATRIXDATA:
-        if (g_tl.tgen_n < 12) g_tl.tgen[g_tl.tgen_n++] = ge_float(arg);
+        if (g_tl.tgen_n < 12) matrix_element(&g_tl.tgen[g_tl.tgen_n++], ge_float(arg));
         break;
     case GE_TEXSCALEU:  g_ge.tex_scale_u  = ge_float(arg); break;
     case GE_TEXSCALEV:  g_ge.tex_scale_v  = ge_float(arg); break;
@@ -5560,13 +5605,15 @@ static void run_list_body(ge_queue *q) {
         /* A FINISH waits for the drawing before it (see "When the GE
          * runs"). */
         if (cmd == GE_FINISH && g_ge_back > g_ge_t) g_ge_t = g_ge_back;
-        const uint64_t _c0 = ge_prof_now();
+        const uint64_t _c0 = g_prof_on == 1 || cmd == GE_PRIM ? ge_prof_now() : 0;
         const uint64_t t0 = g_ge_t;
         q->list += 4;
         g_ge.commands++;
+        /* A command sent again with the same word changes nothing: the counters stay. A matrix's
+         * data word goes to the next element, so set_register compares the element instead. */
+        const uint32_t old_word = g_ge_cmd[cmd];
         g_ge_cmd[cmd] = word;
-        note_xf_command(cmd);
-        note_xs_command(cmd);
+        if (word != old_word && !matrix_data(cmd)) { note_xf_command(cmd); note_xs_command(cmd); }
         g_ge_t += GE_COMMAND_UNITS;
 
         switch (cmd) {
@@ -5616,7 +5663,7 @@ static void run_list_body(ge_queue *q) {
             set_register(cmd, arg);
             break;
         }
-        if (g_prof_on > 0) { g_prof_op[cmd] += ge_prof_now() - _c0; g_prof_opn[cmd]++; }
+        if (g_prof_on == 1 || (g_prof_on > 0 && cmd == GE_PRIM)) { g_prof_op[cmd] += ge_prof_now() - _c0; g_prof_opn[cmd]++; }
     }
 }
 
