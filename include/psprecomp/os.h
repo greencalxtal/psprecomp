@@ -137,6 +137,10 @@ typedef pthread_t psp_os_thread;
 int  psp_os_thread_start(psp_os_thread *t, void (*fn)(void *), void *arg,
                          size_t stack_bytes);
 
+/* The calling thread's id with the host's kernel (the Vita's thread UID), for a
+ * host that asks the kernel about it; 0 where there is none. */
+int  psp_os_thread_self_id(void);
+
 /* End the calling thread. Does not return. Only ever called on a thread this
  * module started. */
 void psp_os_thread_exit(void);

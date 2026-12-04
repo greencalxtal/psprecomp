@@ -280,6 +280,7 @@ int  psp_sched_lost_wake(int kick);
 
 /* Introspection, for the boot report. */
 int      psp_sched_live(void);
+int      psp_sched_host_threads(uint32_t *uid, int *host_id, int max);
 uint32_t psp_sched_current(void);
 
 /* Run `fn` on the host thread of thread `uid`, which is parked waiting for its

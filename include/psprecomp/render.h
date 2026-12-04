@@ -290,6 +290,16 @@ typedef struct {
     float    w[8];              /* bone weights, the first xs->skin_n; PSP_MODEL_PLAIN only */
 } psp_model_vertex;
 
+/* A vertex as a GPU backend's shader takes it (model_reserve): the same as
+ * psp_model_vertex, with the weights as 16 bits, 0x8000 being 1 (the first
+ * xs->skin_n; the rest 0). 52 bytes. */
+typedef struct {
+    float    pos[3], nrm[3];
+    uint32_t rgba;
+    float    u, v;
+    uint16_t w[8];
+} psp_gpu_vertex;
+
 /* The lighting and texture-mapping codes psp_xform_state carries, as the
  * GE's registers give them (PSPSDK pspgu.h's order): a light's type and
  * kind (LIGHTTYPE), the material colours the vertex colour supplies
@@ -419,6 +429,15 @@ typedef struct {
      * it holds written back there, synchronously, before a save state
      * copies VRAM. On the GE's thread, at the safe point. */
     void (*to_memory)(void);
+
+    /* Optional, with draw_model: the vertices of one draw written by ge.c
+     * straight into the backend's own memory, without a psp_model_vertex
+     * between. model_reserve answers room for `count` vertices (NULL: nothing
+     * of this draw reaches the screen); model_commit then says how many were
+     * written there, which may be fewer. The pair takes the place of one
+     * draw_model call. */
+    psp_gpu_vertex *(*model_reserve)(int prim, int count, const psp_xform_state *xs);
+    void (*model_commit)(int prim, int count);
 } psp_render_backend;
 
 /* Select a backend by name ("software", "null", ...). Returns 0 on success,

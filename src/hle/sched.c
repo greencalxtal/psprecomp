@@ -77,6 +77,7 @@ typedef struct {
     psp_park        park;          /* how it last parked: the census (census.h) */
     uint8_t         step;          /* psp_sched_set_step */
     psp_os_thread   host;
+    int             host_id;       /* psp_os_thread_self_id of its host thread */
     int             started;
     int             joined;        /* host thread reaped by psp_sched_join_all */
 } sched_slot;
@@ -199,6 +200,7 @@ void psp_sched_reset(void) {
     g_slot[MAIN_SLOT].uid      = 0;
     g_slot[MAIN_SLOT].state    = PSP_SCHED_RUNNING;
     g_slot[MAIN_SLOT].priority = PSP_MAIN_THREAD_PRIORITY;
+    g_slot[MAIN_SLOT].host_id  = psp_os_thread_self_id();
     g_rq_seq     = 0;
     g_slot_hi    = MAIN_SLOT + 1;
     g_running    = MAIN_SLOT;
@@ -746,6 +748,7 @@ static void thread_main(void *arg) {
      * "which guest thread am I" reads it, including the firmware calls made
      * from the hook below. */
     g_self = (int)(t - g_slot);
+    t->host_id = psp_os_thread_self_id();
     if (g_thread_hook) g_thread_hook();
     jmp_buf base;
     t_base = &base;
@@ -1402,6 +1405,18 @@ int psp_sched_lost_wake(int kick) {
     return asleep;
 }
 
+/* The live guest threads: their uid and host thread id, at most max. */
+int psp_sched_host_threads(uint32_t *uid, int *host_id, int max) {
+    int n = 0;
+    psp_os_lock(&g_lock);
+    for (int i = 0; i < g_slot_hi && n < max; i++)
+        if (g_slot[i].used && g_slot[i].state != PSP_SCHED_DEAD && g_slot[i].host_id) {
+            uid[n] = g_slot[i].uid; host_id[n] = g_slot[i].host_id; n++;
+        }
+    psp_os_unlock(&g_lock);
+    return n;
+}
+
 int psp_sched_live(void) {
     psp_os_lock(&g_lock);
     const int live = live_locked();
@@ -1654,6 +1669,7 @@ static int sched_prepare(void) {
 static void resume_main(void *arg) {
     sched_slot *t = (sched_slot *)arg;
     g_self = (int)(t - g_slot);
+    t->host_id = psp_os_thread_self_id();
     if (g_thread_hook) g_thread_hook();
     jmp_buf base;
     t_base = &base;

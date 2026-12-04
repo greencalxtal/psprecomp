@@ -76,10 +76,20 @@ static uint64_t g_prof[6], g_prof_verts, g_prof_batches, g_prof_tsc0, g_prof_ns0
  * decode and its backend append, the pixel-state pushes, whole list runs,
  * and inside PRIM the texture push, the transform-state fill and the draw's
  * prelude. g_prof_op and g_prof_opn are each command's time and count. */
+/* PROF_CPU_XFORM: a 3D draw the CPU transforms (from the transform state on); PROF_THROUGH: a
+ * through-mode draw after its pixel state; PROF_AFTER: run_prim after draw_prim. g_prof_draws counts
+ * the draws by path (model, CPU transform, through), g_prof_cpu_why the reason a 3D draw stays with
+ * the CPU, and g_prof_marks the marks taken, whose own cost the dump estimates. */
 enum { PROF_DECODE, PROF_APPEND, PROF_PIXEL_STATE, PROF_LIST, PROF_TEXTURE, PROF_XFORM_STATE,
-       PROF_PRELUDE, PROF_M_N };
+       PROF_PRELUDE, PROF_CPU_XFORM, PROF_THROUGH, PROF_AFTER, PROF_M_N };
 static uint64_t g_prof_m[PROF_M_N], g_prof_lists, g_prof_op[256], g_prof_opn[256];
-static inline uint64_t ge_prof_now(void) { return g_prof_on > 0 ? GE_PROF_TSC() : 0; }
+static uint64_t g_prof_draws[3], g_prof_cpu_why[5], g_prof_kept[8], g_prof_marks, g_prof_px_end;
+static double g_prof_mark_ns;
+static inline uint64_t ge_prof_now(void) {
+    if (g_prof_on <= 0) return 0;
+    g_prof_marks++;
+    return GE_PROF_TSC();
+}
 /* Per vertex: only the fine profile (PSPRECOMP_GE_PROFILE=1). */
 static inline uint64_t ge_prof_fine(void) { return g_prof_on == 1 ? GE_PROF_TSC() : 0; }
 static uint64_t ge_prof_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
@@ -87,7 +97,20 @@ static void ge_prof_init(void) {
     const char *e = getenv("PSPRECOMP_GE_PROFILE");
     g_prof_on = (e && *e && *e != '0') ? (*e == '2' ? 2 : 1) : 0;
     if (g_prof_on) { g_prof_tsc0 = GE_PROF_TSC(); g_prof_ns0 = ge_prof_ns(); }
+    /* What one mark costs, measured here: 20,000 of them in a row. */
+    const uint64_t n0 = ge_prof_ns();
+    volatile uint64_t sink = 0;
+    for (int i = 0; i < 20000; i++) sink += GE_PROF_TSC();
+    g_prof_mark_ns = (double)(ge_prof_ns() - n0) / 20000.0;
+    if (g_prof_on) fprintf(stderr, "GE profile: a mark costs %.0f ns\n", g_prof_mark_ns);
 }
+/* Turned off and on during a run (an A/B of the profile's own cost); the level as
+ * PSPRECOMP_GE_PROFILE gives it, 0 for off. */
+void psp_ge_profile_set(int level) {
+    if (level && !g_prof_tsc0) { g_prof_tsc0 = GE_PROF_TSC(); g_prof_ns0 = ge_prof_ns(); }
+    g_prof_on = level;
+}
+int psp_ge_profile_level(void) { return g_prof_on; }
 
 /* A screen coordinate onto the rasterizer's 1/16-pixel grid, floored. A cast
  * alone rounds toward zero, which puts -0.0625 on the wrong side of pixel 0. */
@@ -846,6 +869,17 @@ static void dump_interpreter_profile(FILE *out) {
     fprintf(out, "    inside PRIM as well: texture push %.1f ms, transform-state fill %.1f ms, draw prelude %.1f ms; outside every command (fetch, stall test, dispatch): %.1f ms\n",
             prof_ms((double)g_prof_m[PROF_TEXTURE], cyc_per_ns), prof_ms((double)g_prof_m[PROF_XFORM_STATE], cyc_per_ns),
             prof_ms((double)g_prof_m[PROF_PRELUDE], cyc_per_ns), total - prof_ms((double)opsum, cyc_per_ns));
+    fprintf(out, "    PRIM by path: model %llu draws, CPU transform %llu (%.1f ms), through %llu (%.1f ms); after the draw %.1f ms; "
+                 "3D kept by the CPU: screen-space %llu, kept back %llu, not triangles %llu, backend no %llu, no backend %llu; "
+                 "%llu marks, about %.1f ms of them\n",
+            (unsigned long long)g_prof_draws[0], (unsigned long long)g_prof_draws[1], prof_ms((double)g_prof_m[PROF_CPU_XFORM], cyc_per_ns),
+            (unsigned long long)g_prof_draws[2], prof_ms((double)g_prof_m[PROF_THROUGH], cyc_per_ns), prof_ms((double)g_prof_m[PROF_AFTER], cyc_per_ns),
+            (unsigned long long)g_prof_cpu_why[0], (unsigned long long)g_prof_cpu_why[1], (unsigned long long)g_prof_cpu_why[2],
+            (unsigned long long)g_prof_cpu_why[3], (unsigned long long)g_prof_cpu_why[4],
+            (unsigned long long)g_prof_marks, (double)g_prof_marks * g_prof_mark_ns / 1e6);
+    fprintf(out, "    kept back because: not plain %llu, patch %llu, morph %llu, texture matrix %llu, shade map %llu, no viewport %llu, depth scale 0 %llu, lights %llu\n",
+            (unsigned long long)g_prof_kept[0], (unsigned long long)g_prof_kept[1], (unsigned long long)g_prof_kept[2], (unsigned long long)g_prof_kept[3],
+            (unsigned long long)g_prof_kept[4], (unsigned long long)g_prof_kept[5], (unsigned long long)g_prof_kept[6], (unsigned long long)g_prof_kept[7]);
     /* Costliest first, ties left where this exchange sort leaves them. */
     int order[256]; for (int i = 0; i < 256; i++) order[i] = i;
     for (int a = 0; a < 256; a++) for (int b = a + 1; b < 256; b++) if (g_prof_op[order[b]] > g_prof_op[order[a]]) { int t = order[a]; order[a] = order[b]; order[b] = t; }
@@ -861,6 +895,7 @@ void psp_ge_check_report(FILE *out);
 void psp_ge_profile_reset(void) {
     memset(g_prof, 0, sizeof g_prof); memset(g_prof_m, 0, sizeof g_prof_m);
     memset(g_prof_op, 0, sizeof g_prof_op); memset(g_prof_opn, 0, sizeof g_prof_opn);
+    memset(g_prof_draws, 0, sizeof g_prof_draws); memset(g_prof_cpu_why, 0, sizeof g_prof_cpu_why); memset(g_prof_kept, 0, sizeof g_prof_kept); g_prof_marks = 0;
     memset(g_skin_w, 0, sizeof g_skin_w);
     g_prof_verts = g_prof_batches = g_prof_lists = 0;
     g_wvp_n = g_wvp_same = g_skin_n = g_skin_one = 0;
@@ -3764,6 +3799,83 @@ static uint32_t decode_model_batch(const ge_vlayout *vl, uint32_t first, uint32_
     return decoded;
 }
 
+/* decode_model_batch for a backend's model_reserve: a whole draw, written as the
+ * GPU takes it (psp_gpu_vertex) straight into the backend's memory. The values are
+ * those of decode_model_batch then the backend's own conversion: weights of
+ * 8 and 16 bits become 16 bits exactly (b * 256, h), floats are scaled by
+ * 32768 and clamped as the GXM backend did. Each vertex is put together on the
+ * stack and stored whole, since the ring may be uncached memory. Not for shade
+ * mapping (its coordinates come from the normal): the caller keeps that on
+ * the other path. */
+int psp_ge_direct = 1;
+static uint32_t decode_model_gpu(const ge_vlayout *vl, uint32_t n, int want_normal, int weights,
+                                 psp_gpu_vertex *out) {
+    const uint32_t vtype = vl->vtype;
+    const int stride = vl->stride;
+    const int isz = VT_INDEX(vtype) == 1 ? 1 : VT_INDEX(vtype) == 2 ? 2 : 0;
+    const uint8_t *vspan = NULL, *ispan = NULL;
+    uint32_t vspan_addr = 0;
+    if (!isz) {
+        vspan_addr = g_ge.vaddr;
+        vspan = (const uint8_t *)psp_mem_ptr(vspan_addr, n * (uint32_t)stride);
+    } else {
+        ispan = (const uint8_t *)psp_mem_ptr(g_ge.iaddr, n * (uint32_t)isz);
+        if (ispan) {
+            uint32_t hi = 0;
+            for (uint32_t k = 0; k < n; k++) {
+                const uint32_t ix = isz == 1 ? ispan[k] : (uint32_t)ispan[2 * k] | ((uint32_t)ispan[2 * k + 1] << 8);
+                if (ix > hi) hi = ix;
+            }
+            vspan_addr = g_ge.vaddr;
+            vspan = (const uint8_t *)psp_mem_ptr(g_ge.vaddr, (hi + 1) * (uint32_t)stride);
+        }
+    }
+    const uint32_t base_colour = current_colour();
+    const int vertex_colour = vl->col_off >= 0 && VT_COLOR(vtype) >= 4;
+    const uv_xform *ux = uv_xform_now();
+    const int wfmt = weights ? vl->w_fmt : 0;
+    uint32_t decoded = 0;
+    for (; decoded < n; decoded++) {
+        uint32_t a;
+        const uint8_t *vp;
+        if (!isz) {
+            a = vspan_addr + decoded * (uint32_t)stride;
+            vp = vspan ? vspan + decoded * (uint32_t)stride : (const uint8_t *)psp_mem_ptr(a, (uint32_t)stride);
+        } else if (ispan && vspan) {
+            const uint32_t ix = isz == 1 ? ispan[decoded] : (uint32_t)ispan[2 * decoded] | ((uint32_t)ispan[2 * decoded + 1] << 8);
+            a = vspan_addr + ix * (uint32_t)stride;
+            vp = vspan + ix * (uint32_t)stride;
+        } else {
+            a = vertex_addr(decoded, stride);
+            vp = (const uint8_t *)psp_mem_ptr(a, (uint32_t)stride);
+        }
+        psp_gpu_vertex m;
+        if (!read_pos_model_at(vp, a, vtype, vl->pos_off, m.pos)) break;
+        m.rgba = vertex_colour ? read_colour_at(vp, a, vtype, vl->col_off) : base_colour;
+        if (want_normal) read_normal_model_at(vp, a, vtype, vl->norm_off, m.nrm);
+        else { m.nrm[0] = m.nrm[1] = 0.0f; m.nrm[2] = 1.0f; }
+        read_uv_model_at(ux, vp, a, vtype, vl->tex_off, &m.u, &m.v);
+        if (wfmt) {
+            const int wn = vl->w_n;
+            int k = 0;
+            if (vp && wfmt == 1) for (; k < wn; k++) m.w[k] = (uint16_t)(vp[k] << 8);
+            else if (vp && wfmt == 2) { memcpy(m.w, vp, 2u * (size_t)wn); k = wn; }
+            else {
+                float w[8];
+                read_weights(vl, vp, a, w);
+                for (; k < wn; k++) {
+                    const float f = w[k] * 32768.0f;
+                    m.w[k] = (uint16_t)(f <= 0 ? 0 : f >= 65535.0f ? 65535 : f);
+                }
+            }
+            for (; k < 8; k++) m.w[k] = 0;
+        }
+        out[decoded] = m;
+        note_colour(m.rgba);
+    }
+    return decoded;
+}
+
 static void draw_model_batches(const psp_render_backend *be, uint32_t type, uint32_t count,
                                const ge_vlayout *vl, int want_normal, int plain, uint64_t t_start) {
     static psp_xform_state xs;
@@ -3787,6 +3899,21 @@ static void draw_model_batches(const psp_render_backend *be, uint32_t type, uint
     }
     xs.tex_w = (int)g_ge.tex_w; xs.tex_h = (int)g_ge.tex_h;
     if (g_prof_on > 0) g_prof_m[PROF_XFORM_STATE] += ge_prof_now() - t_start;
+    /* Straight into the backend's memory, the whole draw at once: no batches of
+     * GE_VERTEX_BATCH, so no fan centre to carry over. */
+    if (be->model_reserve && psp_ge_direct && count >= 3 && count <= 16384 && g_tl.tex_map_mode != PSP_TEXMAP_SHADE) {
+        const uint64_t _m0 = ge_prof_now();
+        psp_gpu_vertex *o = be->model_reserve((int)type, (int)count, &xs);
+        const uint64_t _m1 = ge_prof_now();
+        uint32_t decoded = o ? decode_model_gpu(vl, count, want_normal, weights, o) : 0;
+        const uint64_t _m2 = ge_prof_now();
+        if (o) be->model_commit((int)type, (int)decoded);
+        if (g_prof_on > 0) { g_prof_m[PROF_DECODE] += _m2 - _m1; g_prof_m[PROF_APPEND] += _m1 - _m0 + ge_prof_now() - _m2; }
+        if (g_tl.fog_enable) g_fog_verts += decoded;
+        if (g_tl.lighting)   g_lit_verts += decoded;
+        g_model_verts += decoded;
+        return;
+    }
     psp_model_vertex mv[GE_VERTEX_BATCH], centre;
     uint32_t done = 0;
     while (done < count) {
@@ -4127,11 +4254,18 @@ static void draw_prim_transformed(uint32_t type, uint32_t count, const ge_vlayou
     const int kept_back = plain ? g_mv_src || vl->morph_n > 1 || g_tl.tex_map_mode != PSP_TEXMAP_UV || !g_tl.vp_set ||
                                   g_tl.vp_zs == 0.0f || (d.any_light && !g_li.ok)
                                 : d.blended;
-    if (be->draw_model && be->model_ok && !d.screen_space && !kept_back &&
-        (type == PSP_PRIM_TRIANGLES || type == PSP_PRIM_TRIANGLE_STRIP ||
-         type == PSP_PRIM_TRIANGLE_FAN) && be->model_ok()) {
+    const int tris = type == PSP_PRIM_TRIANGLES || type == PSP_PRIM_TRIANGLE_STRIP || type == PSP_PRIM_TRIANGLE_FAN;
+    if (be->draw_model && be->model_ok && !d.screen_space && !kept_back && tris && be->model_ok()) {
         draw_model_batches(be, type, count, vl, d.want_normal, plain, _x0);
+        if (g_prof_on > 0) g_prof_draws[0]++;
         return;
+    }
+    if (g_prof_on > 0) {
+        g_prof_draws[1]++;
+        g_prof_cpu_why[!be->draw_model || !be->model_ok ? 4 : d.screen_space ? 0 : kept_back ? 1 : !tris ? 2 : 3]++;
+        if (kept_back && !d.screen_space)
+            g_prof_kept[!plain ? 0 : g_mv_src ? 1 : vl->morph_n > 1 ? 2 : g_tl.tex_map_mode == PSP_TEXMAP_MATRIX ? 3 :
+                        g_tl.tex_map_mode == PSP_TEXMAP_SHADE ? 4 : !g_tl.vp_set ? 5 : g_tl.vp_zs == 0.0f ? 6 : 7]++;
     }
 
     d.wsp = wvp_split();
@@ -4161,6 +4295,7 @@ static void draw_prim_transformed(uint32_t type, uint32_t count, const ge_vlayou
         if (g_prof_on > 0) { g_prof[5] += ge_prof_now() - _pe; g_prof_batches++; }
         done = batch_next(type, done, decoded, lead, count);
     }
+    if (g_prof_on > 0) g_prof_m[PROF_CPU_XFORM] += ge_prof_now() - _x0;
 }
 
 /* The backend state a draw depends on, pushed at draw time rather than on
@@ -4211,7 +4346,7 @@ static void push_pixel_state_body(void);
 static void push_pixel_state(void) {
     const uint64_t _s0 = ge_prof_now();
     push_pixel_state_body();
-    if (g_prof_on > 0) g_prof_m[PROF_PIXEL_STATE] += ge_prof_now() - _s0;
+    if (g_prof_on > 0) { g_prof_px_end = ge_prof_now(); g_prof_m[PROF_PIXEL_STATE] += g_prof_px_end - _s0; }
 }
 static void push_pixel_state_body(void) {
     const psp_render_backend *be = psp_render_current();
@@ -4427,6 +4562,7 @@ static void draw_prim(uint32_t type, uint32_t count) {
         be->draw((int)type, v, (int)decoded);
         done = batch_next(type, done, decoded, lead, count);
     }
+    if (g_prof_on > 0) { g_prof_m[PROF_THROUGH] += ge_prof_now() - g_prof_px_end; g_prof_draws[2]++; }
 }
 
 /* Bezier and spline patches.
@@ -5452,9 +5588,11 @@ static void run_prim(uint32_t arg) {
     g_ge.vertices += count;
     const uint64_t px0 = psp_render_pixels();
     draw_prim(type, count);
+    const uint64_t _a0 = ge_prof_now();
     advance_vertices(count);
     g_ge_t += GE_PRIM_UNITS + GE_VERTEX_UNITS * count;
     ge_back_push(psp_render_pixels() - px0);
+    if (g_prof_on > 0) g_prof_m[PROF_AFTER] += ge_prof_now() - _a0;
 }
 
 /* BEZIER or SPLINE. Answers 0 when the patch hangs the GE (g_ge_hang). */

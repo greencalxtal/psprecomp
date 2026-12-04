@@ -107,6 +107,8 @@ uint64_t psp_os_mono_ns(void) {
 }
 
 #if defined(__vita__)
+int sceKernelGetThreadId(void);
+int psp_os_thread_self_id(void) { return sceKernelGetThreadId(); }
 /* No clock_nanosleep here: the remaining time, and never less than asked. */
 int sceKernelDelayThread(unsigned int us);
 void psp_os_sleep_until_ns(uint64_t deadline_ns) {
@@ -116,6 +118,7 @@ void psp_os_sleep_until_ns(uint64_t deadline_ns) {
     }
 }
 #else
+int psp_os_thread_self_id(void) { return 0; }
 void psp_os_sleep_until_ns(uint64_t deadline_ns) {
     const struct timespec t = {
         (time_t)(deadline_ns / 1000000000ull),
