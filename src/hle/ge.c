@@ -55,6 +55,7 @@
 static int      g_prof_on = -1;
 static uint64_t g_model_verts;      /* vertices handed to the backend's own transform */
 /* Work that repeats: matrix products, and skinned vertices by weights used. */
+static uint64_t g_lset_n, g_lset_same, g_lv_n, g_lv_lights[5], g_lv_kind[4][4], g_lv_repeat;
 static uint64_t g_wvp_n, g_wvp_same, g_skin_n, g_skin_w[9], g_skin_one;
 static uint64_t g_prof[6], g_prof_verts, g_prof_batches, g_prof_tsc0, g_prof_ns0;
 /* The interpreter on a GPU-transform backend, in g_prof_m: the model path's
@@ -846,6 +847,8 @@ void psp_ge_profile_reset(void) {
     memset(g_skin_w, 0, sizeof g_skin_w);
     g_prof_verts = g_prof_batches = g_prof_lists = 0;
     g_wvp_n = g_wvp_same = g_skin_n = g_skin_one = 0;
+    g_lset_n = g_lset_same = g_lv_n = g_lv_repeat = 0;
+    memset(g_lv_lights, 0, sizeof g_lv_lights); memset(g_lv_kind, 0, sizeof g_lv_kind);
 }
 void psp_ge_profile_dump(FILE *out) {
     if (g_prof_on <= 0) return;
@@ -855,6 +858,12 @@ void psp_ge_profile_dump(FILE *out) {
             (unsigned long long)g_wvp_n, (unsigned long long)g_wvp_same, (unsigned long long)g_skin_n);
     for (int i = 0; i < 9; i++) fprintf(out, " %llu", (unsigned long long)g_skin_w[i]);
     fprintf(out, "; one weight of exactly 1: %llu\n", (unsigned long long)g_skin_one);
+    fprintf(out, "light setups: %llu, the same as the one before: %llu; lit vertices: %llu, by lights on:",
+            (unsigned long long)g_lset_n, (unsigned long long)g_lset_same, (unsigned long long)g_lv_n);
+    for (int i = 0; i < 5; i++) fprintf(out, " %llu", (unsigned long long)g_lv_lights[i]);
+    fprintf(out, "; one of the last 4 again: %llu\nlights by type (directional, point, spot) and kind (diffuse, specular, powered):", (unsigned long long)g_lv_repeat);
+    for (int t = 0; t < 3; t++) { for (int k = 0; k < 3; k++) fprintf(out, " %llu", (unsigned long long)g_lv_kind[t][k]); fprintf(out, " |"); }
+    fprintf(out, "\n");
 }
 
 /* The texture state as last set, and every format and function used. */
@@ -3078,7 +3087,78 @@ static void half_vector(const double L[3], double H[3]) {
     gl_unit(Hv, H);
 }
 
+/* A vertex's material colours as bytes, after MATERIAL_COLOR. */
+typedef struct { int amb[3], dif[3], spc[3]; } lit_material;
+
+/* What light_setup reads, for a cheap "is it the same as before". */
+typedef struct {
+    float m[12], v[3], me[3], ma[3], md[3], ms[3], coef, ga[3];
+    struct { int enable, type, kind; float f[24]; } light[4];
+} light_key;
+static void light_key_now(light_key *k) {
+    memset(k, 0, sizeof *k);
+    memcpy(k->m, g_tl.world, sizeof k->m);
+    k->v[0] = g_tl.view[2]; k->v[1] = g_tl.view[5]; k->v[2] = g_tl.view[8];
+    memcpy(k->me, g_tl.mat_emissive, 12); memcpy(k->ma, g_tl.mat_ambient, 12);
+    memcpy(k->md, g_tl.mat_diffuse, 12); memcpy(k->ms, g_tl.mat_specular, 12);
+    k->coef = g_tl.mat_spec_coef; memcpy(k->ga, g_tl.global_amb, 12);
+    for (int i = 0; i < 4; i++) {
+        if (!g_tl.light[i].enable) continue;
+        k->light[i].enable = 1; k->light[i].type = g_tl.light[i].type; k->light[i].kind = g_tl.light[i].kind;
+        float *f = k->light[i].f;
+        memcpy(f, g_tl.light[i].pos, 12); memcpy(f + 3, g_tl.light[i].dir, 12);
+        memcpy(f + 6, g_tl.light[i].amb, 12); memcpy(f + 9, g_tl.light[i].dif, 12); memcpy(f + 12, g_tl.light[i].spec, 12);
+        f[15] = g_tl.light[i].exponent;
+    }
+}
+/* The same lights in integers (ge_i16), for light_vertex_int: ok when all that is
+ * on is directional and every number of it is finite. mul holds the light's
+ * colours times the material's, for the material they were made with. */
+static struct {
+    int ok, n, mul_ok;
+    struct { ge_i16 L[3], H[3]; int specular, at; } light[4];
+    ge_i16 W[9];
+    lit_material mat;
+    struct { int amb[3], dif[3], spc[3], any_dif, any_spc; } mul[4];
+} g_li;
+
+static int lights_in_integers(void) {
+    g_li.n = 0; g_li.mul_ok = 0;
+    for (int k = 0; k < 9; k++) if (!ge_i_of(g_ls.W[k].v, &g_li.W[k])) return 0;
+    for (int i = 0; i < 4; i++) {
+        if (!g_tl.light[i].enable) continue;
+        if (g_tl.light[i].type != PSP_LIGHT_DIRECTIONAL || g_tl.light[i].kind == PSP_LIGHTKIND_POWERED) return 0;
+        for (int k = 0; k < 3; k++)
+            if (!ge_i_of(g_ls.light[i].L[k].v, &g_li.light[g_li.n].L[k]) ||
+                !ge_i_of(g_ls.light[i].H[k].v, &g_li.light[g_li.n].H[k])) return 0;
+        g_li.light[g_li.n].specular = g_tl.light[i].kind == PSP_LIGHTKIND_SPECULAR;
+        g_li.light[g_li.n].at = i;
+        g_li.n++;
+    }
+    return 1;
+}
+
+static void light_setup_make(void);
 static void light_setup(void) {
+    static light_key key;
+    static int made;
+    light_key now;
+    light_key_now(&now);
+    const int same = made && !memcmp(&key, &now, sizeof now);
+    if (g_prof_on > 0) { g_lset_n++; g_lset_same += same; }
+    if (same && psp_ge_reuse) {
+        if (!ge_check()) return;
+        static char kept[sizeof g_ls];
+        memcpy(kept, &g_ls, sizeof g_ls);
+        light_setup_make();
+        g_check_n++; g_check_bad += memcmp(kept, &g_ls, sizeof g_ls) != 0;
+        return;
+    }
+    key = now; made = 1;
+    light_setup_make();
+    g_li.ok = any_light_enabled() && lights_in_integers();
+}
+static void light_setup_make(void) {
     for (int k = 0; k < 3; k++) {
         g_ls.emissive[k]   = lit_colour_byte(g_tl.mat_emissive[k]);
         g_ls.global_amb[k] = lit_colour_byte(g_tl.global_amb[k]);
@@ -3140,8 +3220,6 @@ static double gl_dot_pre(int ok, double rs, const ge_sp a[3], const ge_sp u[3]) 
 /* x^k for the lighting, k already cut to 5 significant bits (ge_cut(k, 5, 0)). */
 static float gl_pow_k(double x, float k) { return x > 0.0 ? ge_pow((float)x, k) : 0.0f; }
 
-/* A vertex's material colours as bytes, after MATERIAL_COLOR. */
-typedef struct { int amb[3], dif[3], spc[3]; } lit_material;
 
 /* Every enabled light's terms for one vertex (model-space position and
  * normal), added into out, the primary colour, and sec, the secondary. */
@@ -3220,7 +3298,116 @@ static void accumulate_lights(const float model[3], const float nm[3], const lit
     }
 }
 
+/* a . b as ge_sum has it (gl_dot3_sp), in integers. */
+static inline ge_i16 ge_i_dot(const ge_i16 a[3], const ge_i16 b[3]) {
+    int32_t q[3], e[3], E = INT_MIN;
+    for (int k = 0; k < 3; k++) {
+        if (!a[k].s || !b[k].s) { q[k] = 0; continue; }
+        const uint32_t m = (uint32_t)(a[k].s < 0 ? -a[k].s : a[k].s) * (uint32_t)(b[k].s < 0 ? -b[k].s : b[k].s);
+        q[k] = (a[k].s ^ b[k].s) < 0 ? -(int32_t)(m >> 15) : (int32_t)(m >> 15);
+        e[k] = a[k].e + b[k].e;
+        if (e[k] > E) E = e[k];
+    }
+    int32_t sum = 0;
+    for (int k = 0; k < 3; k++) {
+        if (!q[k]) continue;
+        const int d = E - e[k];
+        const int32_t m = (q[k] < 0 ? -q[k] : q[k]) >> (d < 31 ? d : 31);
+        sum += q[k] < 0 ? -m : m;
+    }
+    if (!sum) return (ge_i16){ 0, 0 };
+    uint32_t m = (uint32_t)(sum < 0 ? -sum : sum);
+    const int top = 31 - __builtin_clz(m);
+    m = top > 15 ? m >> (top - 15) : m << (15 - top);
+    return (ge_i16){ sum < 0 ? -(int32_t)m : (int32_t)m, E + top - 15 };
+}
+/* lit_byte of a positive number. */
+static inline int ge_i_byte(ge_i16 x) {
+    if (x.s <= 0) return 0;
+    if (x.e >= 7) return 255;
+    const int sh = 7 - x.e, v = sh > 31 ? 0 : x.s >> sh;
+    return v >= 255 ? 255 : v;
+}
+/* lit_byte(gl_pow_k(x, k)): ge_pow with the exponent and significand at hand. */
+static int ge_i_pow_byte(ge_i16 x, float k) {
+    if (x.s <= 0) return 0;
+    if (x.e <= -126 || x.e >= 127) return lit_byte(gl_pow_k((double)ge_i_float(x), k));
+    const float y = k * ((float)x.e + (float)(x.s - 0x8000) * (1.0f / 32768.0f));
+    if (y < -9.0f) return 0;                   /* under 2^-9 times 2: its byte is 0 */
+    return lit_byte(ge_pow(ge_i_float(x), k));
+}
+
+/* accumulate_lights for lights_in_integers' lights. 0 when the normal is not finite. */
+static int accumulate_lights_int(const float nm[3], const lit_material *m, int out[3], int sec[3]) {
+    ge_i16 N[3], n[3];
+    for (int k = 0; k < 3; k++) if (!ge_i_of(nm[k], &N[k])) return 0;
+    if (!g_li.mul_ok || memcmp(&g_li.mat, m, sizeof *m)) {
+        g_li.mat = *m; g_li.mul_ok = 1;
+        for (int j = 0; j < g_li.n; j++) {
+            const int i = g_li.light[j].at;
+            g_li.mul[j].any_dif = g_li.mul[j].any_spc = 0;
+            for (int k = 0; k < 3; k++) {
+                g_li.mul[j].amb[k] = lit_mul(g_ls.light[i].amb[k], m->amb[k]);
+                g_li.mul[j].dif[k] = lit_mul(g_ls.light[i].dif[k], m->dif[k]);
+                g_li.mul[j].spc[k] = lit_mul(g_ls.light[i].spec[k], m->spc[k]);
+                g_li.mul[j].any_dif |= g_li.mul[j].dif[k];
+                g_li.mul[j].any_spc |= g_li.mul[j].spc[k];
+            }
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        const ge_i16 row[3] = { g_li.W[i], g_li.W[3 + i], g_li.W[6 + i] };
+        n[i] = ge_i_dot(row, N);
+    }
+    const ge_i16 nn = ge_i_dot(n, n);
+    const int n_ok = nn.s > 0;
+    ge_i16 rs = { 0, 0 };
+    if (n_ok) {                                /* ge_rsqrt16 */
+        const int p = nn.e & 1, t = (nn.s & 0x7FFF) >> 8, l = nn.s & 0xFF;
+        rs.s = (int32_t)((128 * (int64_t)ge_rsq_tab[p][t][0] - (int64_t)ge_rsq_tab[p][t][1] * l - 1) >> 8);
+        rs.e = -1 - (nn.e - p) / 2;
+    }
+    for (int j = 0; j < g_li.n; j++) {
+        /* A byte times a colour of 0 is 0 (lit_mul), so what only scales one is not worked out. */
+        int vd = 0, vs = 0;
+        const int spec = g_li.light[j].specular && g_li.mul[j].any_spc;
+        if (n_ok && (g_li.mul[j].any_dif || spec)) {
+            const ge_i16 ndl = ge_i_mul(ge_i_dot(n, g_li.light[j].L), rs);
+            vd = ge_i_byte(ndl);
+            if (spec && ndl.s >= 0) vs = ge_i_pow_byte(ge_i_mul(ge_i_dot(n, g_li.light[j].H), rs), g_ls.spec_k);
+        }
+        for (int k = 0; k < 3; k++) {
+            out[k] += lit_mul(255, lit_mul(255, g_li.mul[j].amb[k] + lit_mul(vd, g_li.mul[j].dif[k])));
+            sec[k] += lit_mul(255, lit_mul(255, lit_mul(vs, g_li.mul[j].spc[k])));
+        }
+    }
+    return 1;
+}
+
+static void accumulate(const float model[3], const float nm[3], const lit_material *m, int out[3], int sec[3]) {
+    int o2[3] = { out[0], out[1], out[2] }, s2[3] = { sec[0], sec[1], sec[2] };
+    if (!psp_ge_reuse || !g_li.ok || !accumulate_lights_int(nm, m, out, sec)) {
+        accumulate_lights(model, nm, m, out, sec);
+        return;
+    }
+    if (ge_check()) {
+        accumulate_lights(model, nm, m, o2, s2);
+        g_check_n++;
+        if (memcmp(o2, out, sizeof o2) || memcmp(s2, sec, sizeof s2)) g_check_bad++;
+    }
+}
+
 static void light_vertex(const float model[3], const float nm[3], uint32_t *rgba, psp_vertex *lit) {
+    if (g_prof_on > 0) {
+        static float last[4][6];
+        static unsigned at;
+        float now[6] = { model[0], model[1], model[2], nm[0], nm[1], nm[2] };
+        for (int i = 0; i < 4; i++) if (!memcmp(last[i], now, sizeof now)) { g_lv_repeat++; break; }
+        memcpy(last[at++ & 3], now, sizeof now);
+        int n = 0;
+        for (int i = 0; i < 4; i++) if (g_tl.light[i].enable) { n++; g_lv_kind[g_tl.light[i].type & 3][g_tl.light[i].kind & 3]++; }
+        g_lv_n++; g_lv_lights[n]++;
+    }
     const int vc[3] = { (int)(*rgba & 0xFFu), (int)((*rgba >> 8) & 0xFFu), (int)((*rgba >> 16) & 0xFFu) };
     /* MATERIAL_COLOR picks which material components the vertex colour
      * supplies: bit 0 ambient, bit 1 diffuse, bit 2 specular. */
@@ -3237,7 +3424,7 @@ static void light_vertex(const float model[3], const float nm[3], uint32_t *rgba
 
     /* With every light disabled the colour is emissive plus ambient and the
      * normal never enters: skip the loop. Same result. */
-    if (any_light_enabled()) accumulate_lights(model, nm, &m, out, sec);
+    if (any_light_enabled()) accumulate(model, nm, &m, out, sec);
 
     /* The alpha comes from the material, or from the vertex when the vertex
      * is supplying the ambient. */
