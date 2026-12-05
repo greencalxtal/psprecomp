@@ -107,6 +107,60 @@ static int follows_vcmp(const a_analysis *an, uint32_t addr) {
     return prev.op == A_VCMP;
 }
 
+/* ---- prefixes the recompiler applies itself ------------------------------------------------
+ *
+ * vpfxs, vpfxt and vpfxd are constants for the next VFPU op. When they come straight before an
+ * op that vfpu.h has a _p form of, in one stretch that nothing enters but at its start (no label
+ * after the first word, no delay slot), the op is written with them as constants and the prefix
+ * words write nothing. A later prefix of the same kind overrides an earlier one, as on the
+ * hardware. Anything else keeps psp_vfpu_set_prefix, and the _p forms fall back to it when a
+ * prefix is pending that the code here did not see. */
+static int pfx_kind(a_op op) { return op == A_VPFXS ? 0 : op == A_VPFXT ? 1 : op == A_VPFXD ? 2 : -1; }
+static int pfx_op(a_op op) {
+    return op == A_VADD || op == A_VSUB || op == A_VMUL || op == A_VSCL || op == A_VMOV || op == A_VDOT ||
+           op == A_VSCMP || op == A_VSGE || op == A_VSLT;
+}
+/* The prefixes the op at `addr` takes from the words before it; 0 when it cannot. */
+static int pfx_group(const ectx *c, uint32_t addr, uint32_t pfx[3], unsigned *m, uint32_t *first) {
+    const a_analysis *an = c->an;
+    const uint32_t owner = c->func->addr;
+    if (!owned_by(an, addr, owner) || c->is_label[widx(an, addr)] || c->is_slot[widx(an, addr)]) return 0;
+    a_insn op;
+    a_decode(fetch(an, addr), addr, &op);
+    if (!pfx_op(op.op)) return 0;
+    pfx[0] = pfx[1] = 0xE4u; pfx[2] = 0;
+    *m = 0;
+    uint32_t a = addr;
+    for (int k = 0; k < 8; k++) {
+        const uint32_t p = a - 4;
+        if (a < an->base + 4 || !owned_by(an, p, owner) || c->is_slot[widx(an, p)]) break;
+        a_insn in;
+        a_decode(fetch(an, p), p, &in);
+        const int w = pfx_kind(in.op);
+        if (w < 0) break;
+        if (!(*m >> w & 1)) { pfx[w] = in.raw & 0xFFFFFFu; *m |= 1u << w; }
+        a = p;
+        if (c->is_label[widx(an, p)]) break;            /* entered here: the words before do not count */
+    }
+    *first = a;
+    return *m != 0;
+}
+/* Is the prefix word at `addr` taken by the op after it (and so writes nothing)? */
+static int pfx_taken(const ectx *c, uint32_t addr) {
+    const a_analysis *an = c->an;
+    uint32_t q = addr;
+    for (int k = 0; k < 8; k++) {
+        if (q >= an->base + an->size) return 0;
+        a_insn in;
+        a_decode(fetch(an, q), q, &in);
+        if (pfx_kind(in.op) < 0) break;
+        q += 4;
+    }
+    uint32_t pfx[3], first;
+    unsigned m;
+    return pfx_group(c, q, pfx, &m, &first) && first <= addr;
+}
+
 static int is_import(const a_analysis *an, uint32_t addr) {
     return an->stub_size && addr >= an->stub_addr &&
            addr < an->stub_addr + an->stub_size;
@@ -452,7 +506,7 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
     case A_MTVC:
         fprintf(f, "%spsp_mtvc(%d, %s);\n", ind, (int)(in->raw & 0xFF) - 128, rt); return;
     case A_MTV:
-        fprintf(f, "%spsp_mtv(%u, %s);\n", ind, in->vd, rt); return;
+        fprintf(f, "%spsp_mtv_i(%u, %s);\n", ind, in->vd, rt); return;
 
     case A_LVL_Q:
         fprintf(f, "%spsp_lvl_q(%u, %s + %d);\n", ind, in->vt, rs, in->imm & ~3); return;
@@ -472,22 +526,57 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
     case A_SV_Q:
         fprintf(f, "%spsp_sv_q_i(%u, %s + %d);\n", ind, in->vt, rs, in->imm & ~3); return;
 
-    case A_VADD:
-        fprintf(f, "%spsp_vadd_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
-    case A_VSUB:
-        fprintf(f, "%spsp_vsub_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
-    case A_VMUL:
-        fprintf(f, "%spsp_vmul_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
+    case A_VADD: {
+        uint32_t px[3], first; unsigned m;
+        if (pfx_group(c, in->addr, px, &m, &first))
+            fprintf(f, "%spsp_vadd_p(%u, %u, %u, %u, 0x%06Xu, 0x%06Xu, 0x%06Xu, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize,
+                    px[0], px[1], px[2], m);
+        else
+            fprintf(f, "%spsp_vadd_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize);
+        return;
+    }
+    case A_VSUB: {
+        uint32_t px[3], first; unsigned m;
+        if (pfx_group(c, in->addr, px, &m, &first))
+            fprintf(f, "%spsp_vsub_p(%u, %u, %u, %u, 0x%06Xu, 0x%06Xu, 0x%06Xu, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize,
+                    px[0], px[1], px[2], m);
+        else
+            fprintf(f, "%spsp_vsub_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize);
+        return;
+    }
+    case A_VMUL: {
+        uint32_t px[3], first; unsigned m;
+        if (pfx_group(c, in->addr, px, &m, &first))
+            fprintf(f, "%spsp_vmul_p(%u, %u, %u, %u, 0x%06Xu, 0x%06Xu, 0x%06Xu, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize,
+                    px[0], px[1], px[2], m);
+        else
+            fprintf(f, "%spsp_vmul_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize);
+        return;
+    }
     case A_VDIV:
         fprintf(f, "%spsp_vdiv(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
     case A_VMIN:
         fprintf(f, "%spsp_vmin(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
     case A_VMAX:
         fprintf(f, "%spsp_vmax(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
-    case A_VDOT:
-        fprintf(f, "%spsp_vdot_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
-    case A_VSCL:
-        fprintf(f, "%spsp_vscl_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
+    case A_VDOT: {
+        uint32_t px[3], first; unsigned m;
+        if (pfx_group(c, in->addr, px, &m, &first))
+            fprintf(f, "%spsp_vdot_p(%u, %u, %u, %u, 0x%06Xu, 0x%06Xu, 0x%06Xu, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize,
+                    px[0], px[1], px[2], m);
+        else
+            fprintf(f, "%spsp_vdot_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize);
+        return;
+    }
+    case A_VSCL: {
+        uint32_t px[3], first; unsigned m;
+        if (pfx_group(c, in->addr, px, &m, &first))
+            fprintf(f, "%spsp_vscl_p(%u, %u, %u, %u, 0x%06Xu, 0x%06Xu, 0x%06Xu, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize,
+                    px[0], px[1], px[2], m);
+        else
+            fprintf(f, "%spsp_vscl_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize);
+        return;
+    }
     case A_VCMP:
         fprintf(f, "%spsp_vcmp_i(%u, %u, %u, %u);\n", ind, in->vd & 0xF, in->vs, in->vt, in->vsize); return;
 
@@ -505,7 +594,7 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
     case A_VF2ID:
         fprintf(f, "%spsp_vf2i(%u, %u, 3, %u, %u);\n", ind, in->vd, in->vs, (in->raw >> 16) & 0x1Fu, in->vsize); return;
     case A_VI2F:
-        fprintf(f, "%spsp_vi2f(%u, %u, %u, %u);\n", ind, in->vd, in->vs, (in->raw >> 16) & 0x1Fu, in->vsize); return;
+        fprintf(f, "%spsp_vi2f_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, (in->raw >> 16) & 0x1Fu, in->vsize); return;
 
     case A_VMOV: case A_VABS: case A_VNEG: case A_VZERO: case A_VONE:
     case A_VRCP: case A_VRSQ: case A_VSQRT: case A_VSIN: case A_VCOS:
@@ -524,8 +613,13 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
         };
         for (size_t k = 0; k < sizeof U / sizeof U[0]; k++) {
             if (U[k].op != in->op) continue;
-            if (in->op == A_VMOV) {             /* written in: psp_vmov_i (vfpu.h) */
-                fprintf(f, "%spsp_vmov_i(%u, %u, %u);\n", ind, in->vd, in->vs, in->vsize);
+            if (in->op == A_VMOV) {             /* written in: psp_vmov_i, or _p with prefixes (vfpu.h) */
+                uint32_t px[3], first; unsigned m;
+                if (pfx_group(c, in->addr, px, &m, &first))
+                    fprintf(f, "%spsp_vmov_p(%u, %u, %u, 0x%06Xu, 0x%06Xu, 0x%06Xu, %u);\n", ind, in->vd, in->vs, in->vsize,
+                            px[0], px[1], px[2], m);
+                else
+                    fprintf(f, "%spsp_vmov_i(%u, %u, %u);\n", ind, in->vd, in->vs, in->vsize);
                 return;
             }
             fprintf(f, "%spsp_vunary(%s, %u, %u, %u);\n",
@@ -581,7 +675,7 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
     case A_VX2I:
         fprintf(f, "%spsp_vx2i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->rt & 3u, in->vsize); return;
     case A_VI2X:
-        fprintf(f, "%spsp_vi2x(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->rt & 3u, in->vsize); return;
+        fprintf(f, "%spsp_vi2x_i(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->rt & 3u, in->vsize); return;
 
     case A_VCMOV:
         fprintf(f, "%spsp_vcmov(%u, %u, %u, %d, %u);\n", ind, in->vd, in->vs,
@@ -594,12 +688,16 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
         fprintf(f, "%spsp_vcrs(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
     case A_VDET:
         fprintf(f, "%spsp_vdet(%u, %u, %u, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
-    case A_VSCMP:
-        fprintf(f, "%spsp_vcmp_val(%u, %u, %u, 0, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
-    case A_VSGE:
-        fprintf(f, "%spsp_vcmp_val(%u, %u, %u, 1, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
-    case A_VSLT:
-        fprintf(f, "%spsp_vcmp_val(%u, %u, %u, 2, %u);\n", ind, in->vd, in->vs, in->vt, in->vsize); return;
+    case A_VSCMP: case A_VSGE: case A_VSLT: {
+        const int kind = in->op == A_VSCMP ? 0 : in->op == A_VSGE ? 1 : 2;
+        uint32_t px[3], first; unsigned m;
+        if (pfx_group(c, in->addr, px, &m, &first))
+            fprintf(f, "%spsp_vcmp_val_p(%u, %u, %u, %d, %u, 0x%06Xu, 0x%06Xu, 0x%06Xu, %u);\n", ind, in->vd, in->vs, in->vt, kind,
+                    in->vsize, px[0], px[1], px[2], m);
+        else
+            fprintf(f, "%spsp_vcmp_val_i(%u, %u, %u, %d, %u);\n", ind, in->vd, in->vs, in->vt, kind, in->vsize);
+        return;
+    }
     case A_VWBN2:
         fprintf(f, "%spsp_vwbn(%u, %u, %u, %u);\n", ind, in->vd, in->vs, (in->raw >> 16) & 0xFFu, in->vsize); return;
     case A_VSBN:
@@ -622,7 +720,7 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
     case A_VTFM2: case A_VTFM3: case A_VTFM4: {
         int hom;
         const int n = a_vtfm_order(in->op, in->vsize, &hom);
-        fprintf(f, "%spsp_vtfm(%u, %u, %u, %d, %d);\n", ind, in->vd, in->vs, in->vt, n, hom);
+        fprintf(f, "%spsp_vtfm_i(%u, %u, %u, %d, %d);\n", ind, in->vd, in->vs, in->vt, n, hom);
         return;
     }
     case A_VMSCL:
@@ -639,12 +737,9 @@ static void emit_simple(ectx *c, const a_insn *in, const char *ind) {
     case A_VMMOV:
         fprintf(f, "%spsp_vmmov(%u, %u, %u);\n", ind, in->vd, in->vs, in->vsize); return;
 
-    case A_VPFXS:
-        fprintf(f, "%spsp_vfpu_set_prefix(0, 0x%06Xu);\n", ind, in->raw & 0xFFFFFF); return;
-    case A_VPFXT:
-        fprintf(f, "%spsp_vfpu_set_prefix(1, 0x%06Xu);\n", ind, in->raw & 0xFFFFFF); return;
-    case A_VPFXD:
-        fprintf(f, "%spsp_vfpu_set_prefix(2, 0x%06Xu);\n", ind, in->raw & 0xFFFFFF); return;
+    case A_VPFXS: case A_VPFXT: case A_VPFXD:
+        if (pfx_taken(c, in->addr)) { fprintf(f, "%s;  /* taken by the op after it */\n", ind); return; }
+        fprintf(f, "%spsp_vfpu_set_prefix(%d, 0x%06Xu);\n", ind, pfx_kind(in->op), in->raw & 0xFFFFFF); return;
 
     case A_SYSCALL:
         fprintf(f, "%spsp_syscall(0x%05Xu);\n", ind, (in->raw >> 6) & 0xFFFFF); return;

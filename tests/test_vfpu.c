@@ -1077,8 +1077,67 @@ static void test_inline_forms(void) {
     CHECK(cmp_bad == 0, "vcmp written in differs %u times", cmp_bad);
 }
 
+/* The _p forms (prefixes as constants) and the other written-in ops, against the functions with the
+ * prefixes set for real. Random prefixes, the values with rules of their own, every size. */
+static void test_prefix_forms(void) {
+    static const uint32_t odd[] = { 0, 0x80000000u, 1, 0x80000001u, 0x007FFFFFu, 0x00800000u, 0x3F800000u, 0xBF800000u,
+                                    0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00000u, 0x7F800001u, 0x7F7FFFFFu, 0x40490FDBu, 0xC2C80000u };
+    float save[128], want[128];
+    unsigned bad[10] = { 0 };
+    uint32_t x = 12345;
+    for (int k = 0; k < 20000; k++) {
+        for (int i = 0; i < 128; i++) {
+            x = x * 1103515245u + 12345u;
+            psp_cpu.v[i] = psp_bits_to_f32(x % 3 ? odd[(x >> 8) % 16] : x ^ (x << 13));
+        }
+        memcpy(save, psp_cpu.v, sizeof save);
+        x = x * 1103515245u + 12345u; const uint32_t vd = x >> 25;
+        x = x * 1103515245u + 12345u; const uint32_t vs = x >> 25;
+        x = x * 1103515245u + 12345u; const uint32_t vt = x >> 25;
+        x = x * 1103515245u + 12345u; const int z = 1 + (int)(x >> 30);
+        x = x * 1103515245u + 12345u; const uint32_t S = k % 4 == 0 ? 0xE4u : (x >> 8) & 0xFFFFFu;
+        x = x * 1103515245u + 12345u; const uint32_t T = k % 5 == 0 ? 0xE4u : (x >> 8) & 0xFFFFFu;
+        x = x * 1103515245u + 12345u; const uint32_t D = k % 3 == 0 ? 0u : (x >> 8) & 0xFFFu;
+        x = x * 1103515245u + 12345u; const unsigned m = 1u + (x >> 29) % 7u;
+        const uint32_t s_ = m & 1 ? S : 0xE4u, t_ = m & 2 ? T : 0xE4u, d_ = m & 4 ? D : 0u;
+#define SETP() do { if (m & 1) psp_vfpu_set_prefix(0, S); if (m & 2) psp_vfpu_set_prefix(1, T); if (m & 4) psp_vfpu_set_prefix(2, D); } while (0)
+#define BOTH(n, slow, fast) do { memcpy(psp_cpu.v, save, sizeof save); SETP(); slow; memcpy(want, psp_cpu.v, sizeof want); \
+                                 memcpy(psp_cpu.v, save, sizeof save); fast; \
+                                 bad[n] += memcmp(want, psp_cpu.v, sizeof want) != 0 || psp_vfpu_prefix_pending(); } while (0)
+        BOTH(0, psp_vadd(vd, vs, vt, z), psp_vadd_p(vd, vs, vt, z, s_, t_, d_, m));
+        BOTH(1, psp_vsub(vd, vs, vt, z), psp_vsub_p(vd, vs, vt, z, s_, t_, d_, m));
+        BOTH(2, psp_vmul(vd, vs, vt, z), psp_vmul_p(vd, vs, vt, z, s_, t_, d_, m));
+        BOTH(3, psp_vscl(vd, vs, vt, z), psp_vscl_p(vd, vs, vt, z, s_, t_, d_, m));
+        BOTH(4, psp_vunary(PSP_VU_MOV, vd, vs, z), psp_vmov_p(vd, vs, z, s_, t_, d_, m));
+        BOTH(5, psp_vdot(vd, vs, vt, z), psp_vdot_p(vd, vs, vt, z, s_, t_, d_, m));
+        BOTH(6, psp_vcmp_val(vd, vs, vt, k % 3, z), psp_vcmp_val_p(vd, vs, vt, k % 3, z, s_, t_, d_, m));
+        /* A prefix already pending that the code did not give: the _p form must take it into account. */
+        memcpy(psp_cpu.v, save, sizeof save); psp_vfpu_set_prefix(2, 0x0F00u); SETP(); psp_vadd(vd, vs, vt, z);
+        memcpy(want, psp_cpu.v, sizeof want);
+        memcpy(psp_cpu.v, save, sizeof save); psp_vfpu_set_prefix(2, 0x0F00u); psp_vadd_p(vd, vs, vt, z, s_, t_, d_, m);
+        bad[7] += memcmp(want, psp_cpu.v, sizeof want) != 0 || psp_vfpu_prefix_pending();
+#undef BOTH
+#undef SETP
+        /* The written-in forms without prefixes. */
+        memcpy(psp_cpu.v, save, sizeof save); psp_vi2f(vd, vs, k & 31, z); memcpy(want, psp_cpu.v, sizeof want);
+        memcpy(psp_cpu.v, save, sizeof save); psp_vi2f_i(vd, vs, k & 31, z); bad[8] += memcmp(want, psp_cpu.v, sizeof want) != 0;
+        if (z >= 2) {
+            const int hom = k & 1;
+            memcpy(psp_cpu.v, save, sizeof save); psp_vtfm(vd, vs, vt, z, hom); memcpy(want, psp_cpu.v, sizeof want);
+            memcpy(psp_cpu.v, save, sizeof save); psp_vtfm_i(vd, vs, vt, z, hom); bad[9] += memcmp(want, psp_cpu.v, sizeof want) != 0;
+        }
+        memcpy(psp_cpu.v, save, sizeof save); psp_vi2x(vd, vs, k & 3, z); memcpy(want, psp_cpu.v, sizeof want);
+        memcpy(psp_cpu.v, save, sizeof save); psp_vi2x_i(vd, vs, k & 3, z); bad[8] += memcmp(want, psp_cpu.v, sizeof want) != 0;
+        memcpy(psp_cpu.v, save, sizeof save); psp_mtv(vd, x); memcpy(want, psp_cpu.v, sizeof want);
+        memcpy(psp_cpu.v, save, sizeof save); psp_mtv_i(vd, x); bad[8] += memcmp(want, psp_cpu.v, sizeof want) != 0;
+    }
+    static const char *const N[10] = { "vadd", "vsub", "vmul", "vscl", "vmov", "vdot", "vscmp/vsge/vslt", "pending prefix", "vi2f/vi2x/mtv", "vtfm" };
+    for (int i = 0; i < 10; i++) CHECK(bad[i] == 0, "%s with prefixes as constants differs %u times", N[i], bad[i]);
+}
+
 int main(void) {
     test_inline_forms();
+    test_prefix_forms();
     if (psp_mem_init() != 0) { printf("memory init failed\n"); return 1; }
     test_control_state();
     psp_cpu_reset();

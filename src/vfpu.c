@@ -218,12 +218,14 @@ static void write_dst(uint32_t vreg, int size, const float in[4]) {
 #define VNAN_QUIET_BITS 0x7FC00001u
 
 static inline float vin(float f) {
+    if (PSP_FAST_MATH) return f;
     const uint32_t b = psp_f32_to_bits(f);
     return (b & 0x7F800000u) ? f : psp_bits_to_f32(b & 0x80000000u);
 }
 
 /* `nan_sign` is 0 or 0x80000000: the sign the operation gives a NaN. */
 static inline float vout(float r, uint32_t nan_sign) {
+    if (PSP_FAST_MATH) return r;
     const uint32_t b = psp_f32_to_bits(r);
     const uint32_t e = b & 0x7F800000u;
     if (e == 0x7F800000u)
@@ -262,6 +264,7 @@ static inline int32_t vkey(float f) {
  * The constants are the hardware's: two extra bits, and an alignment shift
  * clamped at 28 because past that the term cannot reach the result anyway. */
 float psp_vfpu_dot(const float a[4], const float b[4]) {
+    if (PSP_FAST_MATH) return (a[0] * b[0] + a[1] * b[1]) + (a[2] * b[2] + a[3] * b[3]);
     enum { EXTRA_BITS = 2 };
     const uint32_t I = 1u << 23, J = 1u << (23 - EXTRA_BITS);
 

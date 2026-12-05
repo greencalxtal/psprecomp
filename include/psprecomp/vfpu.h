@@ -164,10 +164,12 @@ extern int psp_vfpu_cmp_rec;
 static inline uint32_t psp_vbits(float f) { uint32_t b; __builtin_memcpy(&b, &f, 4); return b; }
 static inline float psp_vfloat(uint32_t b) { float f; __builtin_memcpy(&f, &b, 4); return f; }
 static inline float psp_vin(float f) {
+    if (PSP_FAST_MATH) return f;
     const uint32_t b = psp_vbits(f);
     return (b & 0x7F800000u) ? f : psp_vfloat(b & 0x80000000u);
 }
 static inline float psp_vout(float r, uint32_t nan_sign) {
+    if (PSP_FAST_MATH) return r;
     const uint32_t b = psp_vbits(r), e = b & 0x7F800000u;
     if (e == 0x7F800000u) return (b & 0x007FFFFFu) ? psp_vfloat(0x7F800001u | nan_sign) : r;
     return e ? r : psp_vfloat(b & 0x80000000u);
@@ -454,6 +456,180 @@ void psp_vfpu_reset(void);
 /* Reports an instruction the VFPU cannot yet execute, by address and name. */
 void psp_vfpu_unimplemented(uint32_t addr, const char *what);
 uint64_t psp_vfpu_trap_count(void);
+
+/* ---- prefixes worked out by the recompiler, and more ops written in ---------------------
+ *
+ * A prefix is a constant in the word before the op it rewrites. When emit.c sees vpfxs, vpfxt
+ * or vpfxd straight before one of the ops below, in the same block, it writes the op with the
+ * prefixes as constants (S, T, D; `m` says which of the three the code gave: bit 0 S, 1 T, 2 D)
+ * and no psp_vfpu_set_prefix: the compiler then keeps only the lanes' own work. They read and
+ * write exactly as vfpu.c's read_src and write_dst. With a prefix already pending (set by code
+ * the recompiler could not see, e.g. a branch between), or psp_vfpu_inline off, they set the
+ * given prefixes and call the function. tests/test_vfpu.c compares both ways. */
+static inline void psp_vsrc_p(uint32_t vreg, int size, uint32_t pfx, float out[4]) {
+    float in[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int i = 0; i < size; i++) in[i] = psp_cpu.v[psp_vreg_at(vreg, size, i)];
+    if (pfx == 0xE4u) { for (int i = 0; i < size; i++) out[i] = in[i]; return; }
+    static const float K[8] = { 0.0f, 1.0f, 2.0f, 0.5f, 3.0f, 1.0f / 3.0f, 0.25f, 1.0f / 6.0f };
+    for (int i = 0; i < size; i++) {
+        const unsigned sel = (pfx >> (i * 2)) & 3, ab = (pfx >> (8 + i)) & 1, con = (pfx >> (12 + i)) & 1, neg = (pfx >> (16 + i)) & 1;
+        float v;
+        if (con) v = K[sel + (ab << 2)];
+        else { uint32_t b = psp_vbits(in[sel]); if (ab) b &= 0x7FFFFFFFu; v = psp_vfloat(b); }
+        if (neg) v = psp_vfloat(psp_vbits(v) ^ 0x80000000u);
+        out[i] = v;
+    }
+}
+static inline void psp_vdst_p(uint32_t vreg, int size, uint32_t pfx, const float in[4]) {
+    for (int i = 0; i < size; i++) {
+        if ((pfx >> (8 + i)) & 1) continue;                     /* lane masked out */
+        float v = in[i];
+        switch ((pfx >> (i * 2)) & 3) {
+        case 1: v = v <= 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); break;
+        case 3: v = v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : v); break;
+        default: break;
+        }
+        psp_cpu.v[psp_vreg_at(vreg, size, i)] = v;
+    }
+}
+/* 1 when the written-in form may run; otherwise the prefixes the code gave are set for the function. */
+static inline int psp_vpfx_go(uint32_t S, uint32_t T, uint32_t D, unsigned m) {
+    if (psp_vfpu_inline && psp_vfpu_no_prefix()) return 1;
+    if (m & 1) psp_vfpu_set_prefix(0, S);
+    if (m & 2) psp_vfpu_set_prefix(1, T);
+    if (m & 4) psp_vfpu_set_prefix(2, D);
+    return 0;
+}
+/* The sign-magnitude order of vmin, vmax and vscmp (vfpu.c's vkey). */
+static inline int32_t psp_vkey(float f) {
+    const uint32_t b = psp_vbits(f);
+    if (!(b & 0x7F800000u)) return 0;
+    const int32_t k = (int32_t)(b & 0x7FFFFFFFu);
+    return (b >> 31) ? -k : k;
+}
+#define PSP_VBIN_P(name, expr)                                                                             \
+    static inline void psp_##name##_p(uint32_t vd, uint32_t vs, uint32_t vt, int size,                     \
+                                      uint32_t S, uint32_t T, uint32_t D, unsigned m) {                    \
+        if (!psp_vpfx_go(S, T, D, m)) { psp_##name(vd, vs, vt, size); return; }                          \
+        float sv[4], tv[4], out[4];                                                                        \
+        psp_vsrc_p(vs, size, S, sv); psp_vsrc_p(vt, size, T, tv);                                          \
+        for (int i = 0; i < size; i++) { const float a = sv[i], b = tv[i]; out[i] = (expr); }            \
+        psp_vdst_p(vd, size, D, out);                                                                      \
+    }
+PSP_VBIN_P(vadd, psp_vout(psp_vin(a) + psp_vin(b), 0))
+PSP_VBIN_P(vsub, psp_vout(psp_vin(a) - psp_vin(b), 0))
+PSP_VBIN_P(vmul, psp_vout(psp_vin(a) * psp_vin(b), psp_vsign(a) ^ psp_vsign(b)))
+#undef PSP_VBIN_P
+static inline void psp_vscl_p(uint32_t vd, uint32_t vs, uint32_t vt, int size, uint32_t S, uint32_t T, uint32_t D, unsigned m) {
+    if (!psp_vpfx_go(S, T, D, m)) { psp_vscl(vd, vs, vt, size); return; }
+    float sv[4], tv[4], out[4];
+    psp_vsrc_p(vs, size, S, sv); psp_vsrc_p(vt, 1, T, tv);
+    for (int i = 0; i < size; i++) out[i] = psp_vout(psp_vin(sv[i]) * psp_vin(tv[0]), psp_vsign(sv[i]) ^ psp_vsign(tv[0]));
+    psp_vdst_p(vd, size, D, out);
+}
+static inline void psp_vmov_p(uint32_t vd, uint32_t vs, int size, uint32_t S, uint32_t T, uint32_t D, unsigned m) {
+    if (!psp_vpfx_go(S, T, D, m)) { psp_vunary(0 /* PSP_VU_MOV */, vd, vs, size); return; }
+    float sv[4];
+    psp_vsrc_p(vs, size, S, sv);
+    psp_vdst_p(vd, size, D, sv);
+}
+/* vscmp (kind 0), vsge (1), vslt (2): psp_vcmp_val. */
+static inline void psp_vcmp_val_p(uint32_t vd, uint32_t vs, uint32_t vt, int kind, int size,
+                                  uint32_t S, uint32_t T, uint32_t D, unsigned m) {
+    if (!psp_vpfx_go(S, T, D, m)) { psp_vcmp_val(vd, vs, vt, kind, size); return; }
+    float sv[4], tv[4], d[4];
+    psp_vsrc_p(vs, size, S, sv); psp_vsrc_p(vt, size, T, tv);
+    for (int i = 0; i < size; i++) {
+        if (kind == 0) {
+            const int32_t ks = psp_vkey(sv[i]), kt = psp_vkey(tv[i]);
+            d[i] = (float)((ks > kt) - (ks < kt));
+        } else {
+            const float a = psp_vin(sv[i]), b = psp_vin(tv[i]);
+            d[i] = (a != a) || (b != b) ? 0.0f : kind == 1 ? (a >= b ? 1.0f : 0.0f) : (a < b ? 1.0f : 0.0f);
+        }
+    }
+    psp_vdst_p(vd, size, D, d);
+}
+static inline void psp_vcmp_val_i(uint32_t vd, uint32_t vs, uint32_t vt, int kind, int size) {
+    psp_vcmp_val_p(vd, vs, vt, kind, size, 0xE4u, 0xE4u, 0u, 0u);
+}
+/* The dot-product unit: the exact one (vfpu.c), or under PSP_FAST_MATH the host's sum. */
+static inline float psp_vdot4(const float a[4], const float b[4]) {
+#if PSP_FAST_MATH
+    return (a[0] * b[0] + a[1] * b[1]) + (a[2] * b[2] + a[3] * b[3]);
+#else
+    return psp_vfpu_dot(a, b);
+#endif
+}
+static inline void psp_vdot_p(uint32_t vd, uint32_t vs, uint32_t vt, int size, uint32_t S, uint32_t T, uint32_t D, unsigned m) {
+    if (!psp_vpfx_go(S, T, D, m)) { psp_vdot(vd, vs, vt, size); return; }
+    float a[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, b[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    psp_vsrc_p(vs, size, S, a); psp_vsrc_p(vt, size, T, b);
+    float out[4] = { psp_vdot4(a, b), 0.0f, 0.0f, 0.0f };
+    psp_vdst_p(vd, 1, D, out);
+    psp_vfpu_note_dot(vd, vs, vt, a, b, out[0]);
+}
+/* mtv: no prefix involved. */
+static inline void psp_mtv_i(uint32_t vd, uint32_t bits) {
+    if (!psp_vfpu_inline) { psp_mtv(vd, bits); return; }
+    psp_cpu.v[psp_vreg_at(vd, 1, 0)] = psp_vfloat(bits);
+}
+/* vi2f: integers in the register, divided by 2^scale. */
+static inline void psp_vi2f_i(uint32_t vd, uint32_t vs, int scale, int size) {
+    if (!psp_vfpu_inline || !psp_vfpu_no_prefix()) { psp_vi2f(vd, vs, scale, size); return; }
+    const float mult = 1.0f / (float)(1u << (scale & 0x1F));
+    float out[4];
+    for (int i = 0; i < size; i++) out[i] = (float)(int32_t)psp_vbits(psp_cpu.v[psp_vreg_at(vs, size, i)]) * mult;
+    for (int i = 0; i < size; i++) psp_cpu.v[psp_vreg_at(vd, size, i)] = out[i];
+}
+/* vi2x: 32-bit integers packed down to bytes or halves (psp_vi2x; `kind` is a constant). */
+static inline void psp_vi2x_i(uint32_t vd, uint32_t vs, int kind, int size) {
+    if (!psp_vfpu_inline || !psp_vfpu_no_prefix()) { psp_vi2x(vd, vs, kind, size); return; }
+    uint32_t s[4] = { 0, 0, 0, 0 }, d[4] = { 0, 0, 0, 0 };
+    for (int i = 0; i < size; i++) s[i] = psp_vbits(psp_cpu.v[psp_vreg_at(vs, size, i)]);
+    int oz = 1;
+    if (kind == 0) {
+        for (int i = 0; i < 4; i++) { int32_t v = (int32_t)s[i]; if (v < 0) v = 0; d[0] |= ((uint32_t)(v >> 23) & 0xFFu) << (i * 8); }
+    } else if (kind == 1) {
+        for (int i = 0; i < 4; i++) d[0] |= (s[i] >> 24) << (i * 8);
+    } else {
+        const int elems = (size + 1) / 2;
+        for (int i = 0; i < elems; i++) {
+            if (kind == 2) {
+                int32_t lo = (int32_t)s[i * 2], hi = (int32_t)s[i * 2 + 1];
+                if (lo < 0) lo = 0;
+                if (hi < 0) hi = 0;
+                d[i] = ((uint32_t)(lo >> 15) & 0xFFFFu) | ((uint32_t)(hi >> 15) << 16);
+            } else {
+                d[i] = (s[i * 2] >> 16) | ((s[i * 2 + 1] >> 16) << 16);
+            }
+        }
+        oz = size >= 3 ? 2 : 1;
+    }
+    for (int i = 0; i < oz; i++) psp_cpu.v[psp_vreg_at(vd, oz, i)] = psp_vfloat(d[i]);
+}
+/* vtfm2/3/4 and vhtfm: each lane one pass through the dot unit (vfpu.c's psp_vtfm). Element
+ * [c][r] of the matrix operand as vfpu.c's matrix_cols numbers it. */
+static inline int psp_vmat_at(uint32_t v, int size, int c, int r) {
+    const int mtx = (int)((v >> 2) & 7), col = (int)(v & 3), tr = (int)((v >> 5) & 1);
+    const int row = size == 3 ? (int)((v >> 6) & 1) : (int)((v >> 5) & 2);
+    const int cc = (col + c) & 3, rr = (row + r) & 3;
+    return tr ? mtx * 4 + rr * 32 + cc : mtx * 4 + cc * 32 + rr;
+}
+static inline void psp_vtfm_i(uint32_t vd, uint32_t vs, uint32_t vt, int size, int homogeneous) {
+    if (!psp_vfpu_inline || !psp_vfpu_no_prefix()) { psp_vtfm(vd, vs, vt, size, homogeneous); return; }
+    float in[4], out[4];
+    for (int i = 0; i < size; i++) in[i] = psp_cpu.v[psp_vreg_at(vt, size, i)];
+    const int n = homogeneous ? size - 1 : size;
+    for (int r = 0; r < size; r++) {
+        float a[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, b[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        /* vfpu.c reads the matrix as m[col][row] and uses m[r][c]: column r, row c. */
+        for (int c = 0; c < n; c++) { a[c] = psp_cpu.v[psp_vmat_at(vs, size, r, c)]; b[c] = in[c]; }
+        if (homogeneous) { a[n] = psp_cpu.v[psp_vmat_at(vs, size, r, size - 1)]; b[n] = 1.0f; }
+        out[r] = psp_vdot4(a, b);
+    }
+    for (int r = 0; r < size; r++) psp_cpu.v[psp_vreg_at(vd, size, r)] = out[r];
+}
 
 #ifdef __cplusplus
 }

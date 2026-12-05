@@ -39,6 +39,14 @@ enum {
 /* Canonical ABI register names, indexed by the enum above. */
 extern const char *const psp_reg_names[PSP_NUM_GPR];
 
+/* PSP_FAST_MATH (a build fixes it, 0 by default): the FPU's add, sub, mul and div and the VFPU's
+ * arithmetic in the host's own floats, without the PSP's exception flags, NaN patterns, denormal
+ * flushing or the dot-product unit's rounding. Results then differ in the last bits and at the
+ * edges; the game is checked by behaviour, not bit for bit. The Vita build sets it. */
+#ifndef PSP_FAST_MATH
+#define PSP_FAST_MATH 0
+#endif
+
 typedef struct {
     uint32_t r[PSP_NUM_GPR];   /* r[0] is hardwired zero; see psp_set_reg() */
     uint32_t hi, lo;
@@ -148,7 +156,7 @@ void psp_cpu_reset_thread(void);
 static inline int psp_fcr31_traps(uint32_t v) {
     return ((v >> 12) & (v >> 7) & 0x1Fu) != 0u || (v & PSP_FCR31_E) != 0u;
 }
-static inline int psp_fpu_trap_pending(void) { return psp_fcr31_traps(psp_cpu.fcr31); }
+static inline int psp_fpu_trap_pending(void) { return PSP_FAST_MATH ? 0 : psp_fcr31_traps(psp_cpu.fcr31); }
 
 static inline uint32_t psp_fcr_read(unsigned n) {
     if (n == 31) return psp_cpu.fcr31;

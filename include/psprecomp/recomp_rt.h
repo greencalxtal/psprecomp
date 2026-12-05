@@ -491,21 +491,25 @@ static inline float psp_fpu_result(double exact, int muldiv) {
 }
 
 static inline float psp_fadd(float a, float b) {
+    if (PSP_FAST_MATH) return a + b;
     float n;
     if (psp_fpu_nan_operand(a, b, &n)) return n;
     return psp_fpu_result((double)a + (double)b, 0);
 }
 static inline float psp_fsub(float a, float b) {
+    if (PSP_FAST_MATH) return a - b;
     float n;
     if (psp_fpu_nan_operand(a, b, &n)) return n;
     return psp_fpu_result((double)a - (double)b, 0);
 }
 static inline float psp_fmul(float a, float b) {
+    if (PSP_FAST_MATH) return a * b;
     float n;
     if (psp_fpu_nan_operand(a, b, &n)) return n;
     return psp_fpu_result((double)a * (double)b, 1);
 }
 static inline float psp_fdiv(float a, float b) {
+    if (PSP_FAST_MATH) return a / b;
     float n;
     if (psp_fpu_nan_operand(a, b, &n)) return n;
     const uint32_t ab = psp_f32_to_bits(a), bb = psp_f32_to_bits(b);
