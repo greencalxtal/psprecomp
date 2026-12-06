@@ -17,6 +17,20 @@ src, outdir, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
 base = os.path.basename(src)
 prefix = base[:-len('_funcs.c')] if base.endswith('_funcs.c') else 'recomp'
 lines = open(src, errors='replace').read().split('\n')
+# The builder stores each distinct function body once (build_pc.py
+# share_bodies) and leaves `#include "../_shared/<hash>.inc"` in the module.
+# A chunk is written to another directory than the module, so a relative
+# include is resolved against the module's own and made absolute here; the
+# compiler then finds it without a new -I.
+srcdir = os.path.dirname(os.path.abspath(src))
+
+
+def resolve(text):
+    def one(m):
+        p = m.group(1)
+        q = os.path.join(srcdir, p)
+        return f'#include "{os.path.abspath(q)}"' if not os.path.isabs(p) and os.path.isfile(q) else m.group(0)
+    return re.sub(r'#include "([^"]+)"', one, text)
 starts = [i for i, l in enumerate(lines) if l.startswith('/* ----') and i + 1 < len(lines) and lines[i+1].startswith(' * psp_func_')]
 prelude = lines[:starts[0]]
 reg = next(i for i, l in enumerate(lines) if re.match(r'void psp_recomp_register(_module_\d+)?\(void\) \{', l))
@@ -31,7 +45,7 @@ for c in range(n):
     a = starts[c*per] if c*per < len(starts) else tail_start
     b = starts[(c+1)*per] if (c+1)*per < len(starts) else tail_start
     with open(f'{outdir}/{prefix}_funcs_{c:02d}.c', 'w') as f:
-        f.write('\n'.join(prelude) + '\n' + '\n'.join(lines[a:b]) + '\n')
+        f.write(resolve('\n'.join(prelude) + '\n' + '\n'.join(lines[a:b]) + '\n'))
 with open(f'{outdir}/{prefix}_funcs_reg.c', 'w') as f:
-    f.write('\n'.join(prelude) + '\n#include "at_decls.h"\n' + '\n'.join(lines[tail_start:]) + '\n')
+    f.write(resolve('\n'.join(prelude) + '\n#include "at_decls.h"\n' + '\n'.join(lines[tail_start:]) + '\n'))
 print(f'{len(starts)} functions, {len(lines)} lines -> {n} chunks of ~{per} functions + registration ({len(lines)-tail_start} lines, {len(ats)} thunks)')
