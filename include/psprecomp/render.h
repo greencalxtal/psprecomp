@@ -430,6 +430,14 @@ typedef struct {
      * is what the window shows. */
     void (*set_display)(uint32_t addr, uint32_t stride, int fmt);
 
+    /* Optional: 1 when present() itself writes the PSPRECOMP_FRAMES dumps,
+     * from the buffer it shows. A backend that renders outside guest memory
+     * (a GPU) leaves the guest framebuffer unwritten, so display.c's
+     * dump_frame_seq would read all black -- and two writers to the same
+     * <prefix>-NNNN.ppm names would corrupt the set. 0 (the default) keeps
+     * dump_frame_seq reading the guest framebuffer. */
+    int dumps_frames;
+
     /* Optional, NULL for a backend that draws in guest memory: every target
      * it holds written back there, synchronously, before a save state
      * copies VRAM. On the GE's thread, at the safe point. */

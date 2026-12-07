@@ -323,7 +323,8 @@ static void hle_SetFrameBuf(void) {
         backend->set_display(g_fb_addr, g_fb_width, (int)g_fb_format);
     backend->present();
     score_frame(g_fb_addr);
-    dump_frame_seq(g_fb_addr);
+    if (!backend->dumps_frames)
+        dump_frame_seq(g_fb_addr);
     /* The frame flip. What the game hands the display is what a window shows;
      * with sync==NEXTFRAME this is one vblank early, which for bring-up is
      * indistinguishable and does not drop anything. */
