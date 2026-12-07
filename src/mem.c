@@ -11,6 +11,13 @@
 psp_memory psp_mem;
 uint64_t   psp_mem_bad_access;
 
+/* In a build that counts them (PSPRECOMP_COUNT_MEM): loads and stores through
+ * the accessors, by kind and region. Defined up here because psp_mem_init
+ * clears it; COUNT_MEM below is its reader. */
+#ifdef PSPRECOMP_COUNT_MEM
+uint64_t psp_mem_count[2][3];
+#endif
+
 static void update_windows(void);
 
 /* A relocatable module can live outside all three fixed memory windows. Keep
@@ -522,6 +529,9 @@ int psp_mem_init(void) {
         return -1;
     }
     psp_mem_bad_access = 0;
+#ifdef PSPRECOMP_COUNT_MEM
+    memset(psp_mem_count, 0, sizeof psp_mem_count);
+#endif
     bad_clear(&g_bad_addr);
     bad_clear(&g_bad_site);
     memset(g_ram_write, 0, sizeof g_ram_write);
@@ -706,11 +716,45 @@ static inline void stamp(uint64_t *written, uint32_t off, uint32_t size) {
 /* PSPRECOMP_COUNT_MEM (a build option): how many loads and stores of the game and
  * the runtime go through here, by where they land. [load, store][RAM, module, slow] */
 #ifdef PSPRECOMP_COUNT_MEM
-uint64_t psp_mem_count[2][3];
 #define COUNT_MEM(store, w) (psp_mem_count[store][!(w) ? 2 : (w) == &g_module_window]++)
 #else
 #define COUNT_MEM(store, w) ((void)0)
 #endif
+
+/* The counters as a host's periodic report (T31). `frames` is how many frames
+ * passed since the previous call; the line is per frame, because a total over a
+ * run says nothing about a frame's budget. The first call only takes its
+ * baseline -- a window needs two ends -- so a host may call it unconditionally.
+ *
+ * The third column is not one region: it is whatever the windows did not hold,
+ * counted where the window is chosen, before psp_mem_ptr says whether it was
+ * VRAM, the scratchpad or an unmapped address. Splitting it would change the
+ * array's shape, and every reader of psp_mem_count (ge.c, profile.c) indexes
+ * the three columns. Without the flag this prints nothing, so a host can call
+ * it in any build. */
+void psp_mem_count_report(FILE *out, uint64_t frames) {
+#ifdef PSPRECOMP_COUNT_MEM
+    static uint64_t last[2][3];
+    static int started;
+    if (!out) return;
+    if (!started) { memcpy(last, psp_mem_count, sizeof last); started = 1; return; }
+    const uint64_t n = frames ? frames : 1;
+    uint64_t d[2][3];
+    for (int s = 0; s < 2; s++)
+        for (int i = 0; i < 3; i++) d[s][i] = psp_mem_count[s][i] - last[s][i];
+    memcpy(last, psp_mem_count, sizeof last);
+    fprintf(out, "mem: %llu loads/frame (RAM %llu, module %llu, slow %llu), "
+                 "%llu stores/frame (RAM %llu, module %llu, slow %llu), over %llu frames\n",
+            (unsigned long long)((d[0][0] + d[0][1] + d[0][2]) / n),
+            (unsigned long long)(d[0][0] / n), (unsigned long long)(d[0][1] / n),
+            (unsigned long long)(d[0][2] / n),
+            (unsigned long long)((d[1][0] + d[1][1] + d[1][2]) / n),
+            (unsigned long long)(d[1][0] / n), (unsigned long long)(d[1][1] / n),
+            (unsigned long long)(d[1][2] / n), (unsigned long long)n);
+#else
+    (void)out; (void)frames;
+#endif
+}
 
 /* The accessors themselves. Noinline, as the slow halves are: a game's link
  * optimizes its code together with the runtime (compile_game.py), and would

@@ -158,6 +158,13 @@ int psp_mem_watch_hits(void);
  * 32 reports before the write in question. */
 void psp_mem_watch_arm(int armed);
 
+/* The accessors' counters, in a build that counts them (PSPRECOMP_COUNT_MEM):
+ * one line per `frames` frames -- loads and stores, split by where they landed
+ * (main RAM, the module image, everything else) -- because a total over a run
+ * says nothing about a frame's budget. The first call only takes a baseline.
+ * Without the flag nothing is printed, so a host may call it in any build. */
+void psp_mem_count_report(FILE *out, uint64_t frames);
+
 /* Guest loads and stores. Nearly every one lands in main RAM or in the module
  * image, and there it needs nothing but an offset and, for a store, a new
  * write generation: mem.c answers those first, from a two-window map it keeps
