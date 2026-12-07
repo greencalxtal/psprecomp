@@ -1,5 +1,6 @@
 /* psprecomp — PSP memory map. See include/psprecomp/mem.h. */
 
+#define PSPRECOMP_MEM_IMPL   /* this file is the implementation: no inline wrappers (mem.h) */
 #include "psprecomp/mem.h"
 #include "psprecomp/dispatch.h"
 #include "psprecomp/cpu.h"
@@ -27,6 +28,16 @@ static uint8_t *g_module;
 static uint32_t g_module_base, g_module_size;
 static uint64_t *g_module_write;
 
+/* The accessors' window map and write serial (psp_mem_window in mem.h): not
+ * static because an inline build reads them from the callers' code, and it
+ * must read the very objects this file updates. */
+psp_mem_window psp_mem_ram_window, psp_mem_module_window;
+uint64_t psp_mem_write_stamp;
+/* The inline accessors' A/B gate (mem.h, PSPRECOMP_MEM_AB): 1 runs the inline
+ * fast path. It exists in every build so that a host compiled with the gate
+ * can flip it; without the gate nothing reads it. */
+int psp_mem_inline_ab = 1;
+
 /* ---- write generations ---------------------------------------------------
  *
  * A GPU texture cache cannot use an address as the identity of its contents:
@@ -41,12 +52,13 @@ static uint64_t *g_module_write;
  * every recompiled store atomic would buy no additional ordering and charge
  * the hottest path in the runtime for it. */
 enum { WRITE_GRANULE_SHIFT = 8, WRITE_GRANULE = 1 << WRITE_GRANULE_SHIFT };
+/* 8 is also what psp_mem_stamp_write (mem.h) shifts the offset by: it indexes
+ * these same tables. */
 /* The granules that cover a size in bytes. */
 #define GRANULES(bytes) (((bytes) + WRITE_GRANULE - 1) / WRITE_GRANULE)
 static uint64_t g_ram_write[GRANULES(PSP_RAM_SIZE)];
 static uint64_t g_vram_write[GRANULES(PSP_VRAM_SIZE)];
 static uint64_t g_scratch_write[GRANULES(PSP_SCRATCH_SIZE)];
-static uint64_t g_write_serial;
 
 /* Whether the module image overlaps each fixed region, set when it is mapped.
  * The module is checked first everywhere, so its part of such a region is
@@ -135,11 +147,11 @@ static uint64_t *backing_piece(uint32_t a, uint32_t *off, uint64_t *stop) {
 }
 
 static uint64_t next_stamp(void) {
-    uint64_t stamp = ++g_write_serial;
+    uint64_t stamp = ++psp_mem_write_stamp;
     /* Zero is the pristine-memory generation. In practice wrapping a 64-bit
      * write count is unreachable; retaining the invariant still costs one
      * branch and keeps the API honest. stamp() below does the same. */
-    if (!stamp) stamp = ++g_write_serial;
+    if (!stamp) stamp = ++psp_mem_write_stamp;
     return stamp;
 }
 
@@ -193,7 +205,7 @@ static MEM_NOINLINE uint64_t walk_range(uint32_t addr, uint32_t size, int mark) 
     return result;
 }
 
-uint64_t psp_mem_write_serial(void) { return g_write_serial; }
+uint64_t psp_mem_write_serial(void) { return psp_mem_write_stamp; }
 
 uint64_t psp_mem_range_generation(uint32_t addr, uint32_t size) {
     if (!size) return 0;
@@ -318,24 +330,16 @@ static void note_write_val(uint32_t addr, uint32_t width, uint32_t val) {
  * scratchpad, unmapped addresses, an access that runs past a window's end, and
  * every store while the write watch or the write observer could be told about
  * it. A window holds only addresses that psp_mem_ptr maps to that one backing,
- * so both halves agree on every byte, and the two windows never overlap. */
-typedef struct {
-    uint8_t  *host;         /* the backing byte of guest address `base` */
-    uint64_t *written;      /* write generations, granule 0 at `base` */
-    uint32_t  base;         /* masked guest address */
-    uint32_t  load_span;    /* bytes from base a load may reach here; 0 for none */
-    uint32_t  store_span;   /* the same for a store */
-} mem_window;
-
-/* RAM is checked first: it holds the stacks. */
-static mem_window g_ram_window, g_module_window;
+ * so both halves agree on every byte, and the two windows never overlap. The
+ * type and these two objects are psp_mem_window and its externs in mem.h:
+ * an inline build reads them from the caller's code. */
 
 /* A store a window may take: none while the watch is set, since
  * note_write_val must see every one, and none in a window the write observer
  * could be told about. The observer is called when a < hi && a + size > lo,
  * which no store inside w can satisfy if w starts at or above hi or ends at
  * or below lo. */
-static uint32_t store_span(const mem_window *w) {
+static uint32_t store_span(const psp_mem_window *w) {
     if (g_wwatch) return 0;
     if (g_write_observer && w->base < g_write_watch_hi &&
         (uint64_t)w->base + w->load_span > g_write_watch_lo)
@@ -350,7 +354,7 @@ static uint32_t store_span(const mem_window *w) {
  * address psp_mem_ptr would give to the other backing, and the two windows
  * never overlap. */
 static void update_windows(void) {
-    mem_window *module = &g_module_window, *ram = &g_ram_window;
+    psp_mem_window *module = &psp_mem_module_window, *ram = &psp_mem_ram_window;
     module->host = g_module;
     module->written = g_module_write;
     module->base = g_module_base;
@@ -693,30 +697,20 @@ MEM_NOINLINE void psp_write32_slow(uint32_t addr, uint32_t val) { WRITE_BODY(uin
 MEM_NOINLINE void psp_write_f32_slow(uint32_t addr, float  val) { WRITE_BODY(float)    }
 
 /* The window holding all `size` bytes at masked address `a` for a load
- * (store 0) or a store (store 1), or NULL. */
-static inline const mem_window *window_at(uint32_t a, uint32_t size, int store) {
-    const mem_window *w = &g_ram_window;
-    if ((uint64_t)(a - w->base) + size <= (store ? w->store_span : w->load_span)) return w;
-    w = &g_module_window;
-    if ((uint64_t)(a - w->base) + size <= (store ? w->store_span : w->load_span)) return w;
-    return NULL;
-}
+ * (store 0) or a store (store 1), or NULL. psp_mem_window_at (mem.h) is the
+ * same check for the inline path; this file uses that one too. */
 
 /* What psp_mem_mark_write does for a store of `size` bytes at `off` in a
  * window: one new generation on the granules it touches (at most two, as
- * size <= 256). */
+ * size <= 256). The inline store (mem.h) runs the same helper. */
 static inline void stamp(uint64_t *written, uint32_t off, uint32_t size) {
-    uint64_t generation = g_write_serial + 1;
-    generation += !generation;   /* zero is the pristine-memory generation */
-    g_write_serial = generation;
-    written[off >> WRITE_GRANULE_SHIFT] = generation;
-    written[(off + size - 1u) >> WRITE_GRANULE_SHIFT] = generation;
+    psp_mem_stamp_write(written, off, size, &psp_mem_write_stamp);
 }
 
 /* PSPRECOMP_COUNT_MEM (a build option): how many loads and stores of the game and
  * the runtime go through here, by where they land. [load, store][RAM, module, slow] */
 #ifdef PSPRECOMP_COUNT_MEM
-#define COUNT_MEM(store, w) (psp_mem_count[store][!(w) ? 2 : (w) == &g_module_window]++)
+#define COUNT_MEM(store, w) (psp_mem_count[store][!(w) ? 2 : (w) == &psp_mem_module_window]++)
 #else
 #define COUNT_MEM(store, w) ((void)0)
 #endif
@@ -761,7 +755,7 @@ void psp_mem_count_report(FILE *out, uint64_t frames) {
  * otherwise copy these into every load and store again. */
 #define FAST_READ(TYPE, slow)                                                 \
     const uint32_t a = addr & PSP_ADDR_MASK;                                  \
-    const mem_window *w = window_at(a, (uint32_t)sizeof(TYPE), 0);            \
+    const psp_mem_window *w = psp_mem_window_at(a, (uint32_t)sizeof(TYPE), 0); \
     COUNT_MEM(0, w);                                                          \
     if (!w) return slow(addr);                                                \
     TYPE v;                                                                   \
@@ -772,7 +766,7 @@ void psp_mem_count_report(FILE *out, uint64_t frames) {
  * but nothing tells the compiler so. */
 #define FAST_WRITE(TYPE, slow)                                                \
     const uint32_t a = addr & PSP_ADDR_MASK;                                  \
-    const mem_window *w = window_at(a, (uint32_t)sizeof(TYPE), 1);            \
+    const psp_mem_window *w = psp_mem_window_at(a, (uint32_t)sizeof(TYPE), 1); \
     COUNT_MEM(1, w);                                                          \
     if (!w) { slow(addr, val); return; }                                      \
     const uint32_t off = a - w->base;                                         \

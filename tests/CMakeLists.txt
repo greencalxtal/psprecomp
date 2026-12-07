@@ -20,6 +20,14 @@ add_executable(test_runtime test_runtime.c)
 target_link_libraries(test_runtime PRIVATE psprecomp)
 add_test(NAME runtime COMMAND test_runtime)
 
+# The same test with the accessors inlined (psp_mem_inline, mem.h): the inline
+# fast path must answer exactly as the out-of-line functions do, including the
+# window edges, the module image, observers, watches and bad accesses.
+add_executable(test_runtime_inline test_runtime.c)
+target_link_libraries(test_runtime_inline PRIVATE psprecomp)
+target_compile_definitions(test_runtime_inline PRIVATE psp_mem_inline=1)
+add_test(NAME runtime_inline COMMAND test_runtime_inline)
+
 add_executable(test_container test_container.c)
 target_link_libraries(test_container PRIVATE allegrex_core)
 add_test(NAME container COMMAND test_container)

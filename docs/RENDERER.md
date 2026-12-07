@@ -738,6 +738,14 @@ call site, and the map is private to `src/mem.c`. The slow halves are
 `noinline` too: the inline build's link had copied them into about 4,000 call
 sites.
 
+That is the PC. The Vita's Cortex-A9 is a different CPU, and the call there is
+a much larger share of the work (`bench.c` measures `psp_read32` at 30.8 ns),
+so the accessors have an inline fast path behind a build flag
+(`psp_mem_inline`, `mem.h`): off by default, and the console's own A/B
+(`--mem-inline`, `PW_MEM_AB`) decides it there. The fast path reads the same
+window map and stamps stores with the same generation helper as the
+out-of-line functions, which remain the slow path and the A/B arm.
+
 zig cc adds DWARF by default, and for generated C it was most of the game's
 file. Nothing reads it: profwatch symbolizes with `nm`, gdb's backtraces need
 only the symbol table and `.eh_frame`, and save states are guest state.

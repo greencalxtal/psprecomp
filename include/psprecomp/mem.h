@@ -196,6 +196,145 @@ void psp_write16_slow(uint32_t addr, uint16_t val);
 void psp_write32_slow(uint32_t addr, uint32_t val);
 void psp_write_f32_slow(uint32_t addr, float val);
 
+/* ---- the accessors' fast path, inline (a build option) -------------------
+ *
+ * With psp_mem_inline fixed by the build (-Dpsp_mem_inline=1), psp_read* and
+ * psp_write* above become static inline wrappers: the common case -- a load or
+ * store inside the RAM or the module window -- is answered in the caller, and
+ * everything else calls the same out-of-line slow half the function would.
+ *
+ * Off by default, and it stays off on PC unless a build asks for it: there,
+ * inlining every accessor doubled WipEout's game code and won nothing (the
+ * note above). The A9 is a different CPU, so the pair in src/vita/bench.c
+ * measures it on the console. PSPRECOMP_MEM_AB adds a runtime switch for a
+ * one-run A/B, since a build-time choice otherwise needs two runs.
+ *
+ * The state the wrappers read is mem.c's window map, exposed here because
+ * that is where the fast path now lives. It is not API: nothing outside
+ * mem.c and these wrappers may touch it.
+ */
+#ifndef psp_mem_inline
+#define psp_mem_inline 0        /* a build may fix it with -Dpsp_mem_inline=1 */
+#endif
+
+#if psp_mem_inline || defined(PSPRECOMP_MEM_IMPL)
+
+/* The two windows mem.c's accessors answer from, and the write serial their
+ * stores stamp. In the header because an inline store must do exactly what
+ * the out-of-line one did, and the two are kept together. */
+typedef struct {
+    uint8_t  *host;         /* the backing byte of guest address `base` */
+    uint64_t *written;      /* write generations, granule 0 at `base` */
+    uint32_t  base;         /* masked guest address */
+    uint32_t  load_span;    /* bytes from base a load may reach here; 0 for none */
+    uint32_t  store_span;   /* the same for a store */
+} psp_mem_window;
+
+/* One new generation on the granules a store of `size` bytes at `off` touches
+ * (at most two, as size <= 256). mem.c's stamp() is this function: the inline
+ * store cannot drift from the out-of-line one. */
+static inline void psp_mem_stamp_write(uint64_t *written, uint32_t off, uint32_t size,
+                                       uint64_t *serial) {
+    uint64_t generation = *serial + 1;
+    generation += !generation;   /* zero is the pristine-memory generation */
+    *serial = generation;
+    written[off >> 8] = generation;
+    written[(off + size - 1u) >> 8] = generation;
+}
+
+extern psp_mem_window psp_mem_ram_window, psp_mem_module_window;
+extern uint64_t psp_mem_write_stamp;
+
+/* The window holding all `size` bytes at masked address `a` for a load
+ * (store 0) or a store (store 1), or NULL. RAM is checked first: it holds the
+ * stacks. mem.c answers from it and so does the inline path. */
+static inline const psp_mem_window *psp_mem_window_at(uint32_t a, uint32_t size, int store) {
+    const psp_mem_window *w = &psp_mem_ram_window;
+    if ((uint64_t)(a - w->base) + size <= (store ? w->store_span : w->load_span)) return w;
+    w = &psp_mem_module_window;
+    if ((uint64_t)(a - w->base) + size <= (store ? w->store_span : w->load_span)) return w;
+    return NULL;
+}
+#endif
+
+#if psp_mem_inline && !defined(PSPRECOMP_MEM_IMPL)
+
+#ifdef PSPRECOMP_MEM_AB
+/* A runtime A/B: 1 runs the inline fast path, 0 the out-of-line function.
+ * Only a build that asks for it pays the branch; see PW_MEM_AB in the Vita host. */
+extern int psp_mem_inline_ab;
+#endif
+
+#ifdef PSPRECOMP_COUNT_MEM
+extern uint64_t psp_mem_count[2][3];
+#define PSP_MEM_COUNT(store, w) (psp_mem_count[store][!(w) ? 2 : (w) == &psp_mem_module_window]++)
+#else
+#define PSP_MEM_COUNT(store, w) ((void)0)
+#endif
+
+#ifdef PSPRECOMP_MEM_AB
+#define PSP_MEM_AB_READ(fn, addr)       do { if (!psp_mem_inline_ab) return fn(addr); } while (0)
+#define PSP_MEM_AB_WRITE(fn, addr, val) do { if (!psp_mem_inline_ab) { fn(addr, val); return; } } while (0)
+#else
+#define PSP_MEM_AB_READ(fn, addr)       ((void)0)
+#define PSP_MEM_AB_WRITE(fn, addr, val) ((void)0)
+#endif
+
+/* mem.c's FAST_READ and FAST_WRITE, with the call on the slow path only.
+ * fn is the out-of-line name, which no macro has rewritten yet. */
+#define PSP_MEM_INLINE_READ(TYPE, fn, slow)                                        \
+    static inline TYPE fn##_inline(uint32_t addr) {                                \
+        PSP_MEM_AB_READ(fn, addr);                                                 \
+        const uint32_t a = addr & PSP_ADDR_MASK;                                    \
+        const psp_mem_window *w = psp_mem_window_at(a, (uint32_t)sizeof(TYPE), 0);  \
+        PSP_MEM_COUNT(0, w);                                                       \
+        if (!w) return slow(addr);                                                  \
+        TYPE v;                                                                    \
+        memcpy(&v, w->host + (a - w->base), sizeof v);                              \
+        return v;                                                                  \
+    }
+#define PSP_MEM_INLINE_WRITE(TYPE, fn, slow)                                       \
+    static inline void fn##_inline(uint32_t addr, TYPE val) {                      \
+        PSP_MEM_AB_WRITE(fn, addr, val);                                            \
+        const uint32_t a = addr & PSP_ADDR_MASK;                                    \
+        const psp_mem_window *w = psp_mem_window_at(a, (uint32_t)sizeof(TYPE), 1);  \
+        PSP_MEM_COUNT(1, w);                                                       \
+        if (!w) { slow(addr, val); return; }                                        \
+        const uint32_t off = a - w->base;                                           \
+        uint64_t *const written = w->written;                                       \
+        memcpy(w->host + off, &val, sizeof(TYPE));                                  \
+        psp_mem_stamp_write(written, off, (uint32_t)sizeof(TYPE), &psp_mem_write_stamp); \
+    }
+
+PSP_MEM_INLINE_READ(uint8_t,  psp_read8,  psp_read8_slow)
+PSP_MEM_INLINE_READ(uint16_t, psp_read16, psp_read16_slow)
+PSP_MEM_INLINE_READ(uint32_t, psp_read32, psp_read32_slow)
+PSP_MEM_INLINE_READ(float,    psp_read_f32, psp_read_f32_slow)
+
+PSP_MEM_INLINE_WRITE(uint8_t,  psp_write8,  psp_write8_slow)
+PSP_MEM_INLINE_WRITE(uint16_t, psp_write16, psp_write16_slow)
+PSP_MEM_INLINE_WRITE(uint32_t, psp_write32, psp_write32_slow)
+PSP_MEM_INLINE_WRITE(float,    psp_write_f32, psp_write_f32_slow)
+
+#undef PSP_MEM_INLINE_READ
+#undef PSP_MEM_INLINE_WRITE
+#undef PSP_MEM_AB_READ
+#undef PSP_MEM_AB_WRITE
+#undef PSP_MEM_COUNT
+
+/* Everything below sees the inline form. The out-of-line functions keep their
+ * names for the A/B arm and for anything that takes their address. */
+#define psp_read8(addr)        psp_read8_inline(addr)
+#define psp_read16(addr)       psp_read16_inline(addr)
+#define psp_read32(addr)       psp_read32_inline(addr)
+#define psp_read_f32(addr)     psp_read_f32_inline(addr)
+#define psp_write8(addr, val)  psp_write8_inline(addr, val)
+#define psp_write16(addr, val) psp_write16_inline(addr, val)
+#define psp_write32(addr, val) psp_write32_inline(addr, val)
+#define psp_write_f32(addr, val) psp_write_f32_inline(addr, val)
+
+#endif /* psp_mem_inline */
+
 /* A 64-bit value as the guest keeps one: two words, the low word first. */
 static inline uint64_t psp_read64(uint32_t addr) {
     return (uint64_t)psp_read32(addr) | ((uint64_t)psp_read32(addr + 4) << 32);
