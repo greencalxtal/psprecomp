@@ -34,6 +34,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ---- PSPRECOMP_GE_PROFILE=1 -- where the transform pipeline spends its time
  *
@@ -67,6 +68,14 @@ static uint32_t g_xf_gen = 1;
 static inline void note_xf_command(uint32_t cmd) {
     if ((cmd >= 0x18 && cmd <= 0x1B) || (cmd >= 0x3A && cmd <= 0x3F) || (cmd >= 0x53 && cmd <= 0x9A)) g_xf_gen++;
 }
+/* The state a draw pushes at the backend on every draw -- the texture and clut
+ * binding (push_texture_state) and the pixel state (push_pixel_state) -- stays
+ * what it was until a command that writes one of the registers it reads
+ * arrives: one generation per family, moved by note_push_command where the
+ * walk already classifies its commands. A draw pushes a family only when its
+ * generation differs from the one last pushed. */
+static uint32_t g_tex_gen = 1;
+static uint32_t g_pix_gen = 1;
 static uint64_t g_vrep_n, g_vrep_hit, g_vrep_bone;   /* vertices whose position was worked out before with the same matrices */
 static uint32_t g_bone_gen;
 static uint64_t g_lset_n, g_lset_same, g_lv_n, g_lv_lights[5], g_lv_kind[4][4], g_lv_repeat;
@@ -84,6 +93,7 @@ enum { PROF_DECODE, PROF_APPEND, PROF_PIXEL_STATE, PROF_LIST, PROF_TEXTURE, PROF
        PROF_PRELUDE, PROF_CPU_XFORM, PROF_THROUGH, PROF_AFTER, PROF_M_N };
 static uint64_t g_prof_m[PROF_M_N], g_prof_lists, g_prof_op[256], g_prof_opn[256];
 static uint64_t g_prof_draws[3], g_prof_cpu_why[5], g_prof_kept[8], g_prof_marks, g_prof_px_end;
+static uint64_t g_tex_skips, g_pix_skips;   /* draws whose push was kept; see push_texture_state */
 static uint64_t g_texgen_src[4], g_texgen_q[3];  /* vertices by source (TEXPROJ), and by q: 1, 0, other */
 static double g_prof_mark_ns;
 static inline uint64_t ge_prof_now(void) {
@@ -829,10 +839,11 @@ void psp_ge_reset(void) {
     g_draw_2d_tex = g_draw_2d_flat = g_draw_3d_tex = g_draw_3d_flat = 0;
     g_col_n = 0; g_col_last_valid = 0;
     g_clear_draws = g_clear_z_draws = 0;
+    g_tex_skips = g_pix_skips = 0;
     memset(&g_tl, 0, sizeof g_tl);
     memset(g_ge_cmd, 0, sizeof g_ge_cmd);
     g_bone16_ok = 0;
-    g_xf_gen++; g_xs_gen++;
+    g_xf_gen++; g_xs_gen++; g_tex_gen++; g_pix_gen++;
     memset(&g_light_eye_from, 0, sizeof g_light_eye_from);
     g_next_id = g_head_id = 0x00080000u;
 }
@@ -858,6 +869,8 @@ static void dump_transform_profile(FILE *out) {
 
 /* PSPRECOMP_GE_PROFILE's list walk: its parts, and the twelve costliest
  * commands. */
+static int ge_check(void);              /* PSPRECOMP_GE_CHECK; see below */
+void psp_ge_check_report(FILE *out);    /* declared again with its definition */
 static void dump_interpreter_profile(FILE *out) {
     const double cyc_per_ns = prof_cyc_per_ns();
     const double total = prof_ms((double)g_prof_m[PROF_LIST], cyc_per_ns);
@@ -870,6 +883,9 @@ static void dump_interpreter_profile(FILE *out) {
     fprintf(out, "    inside PRIM as well: texture push %.1f ms, transform-state fill %.1f ms, draw prelude %.1f ms; outside every command (fetch, stall test, dispatch): %.1f ms\n",
             prof_ms((double)g_prof_m[PROF_TEXTURE], cyc_per_ns), prof_ms((double)g_prof_m[PROF_XFORM_STATE], cyc_per_ns),
             prof_ms((double)g_prof_m[PROF_PRELUDE], cyc_per_ns), total - prof_ms((double)opsum, cyc_per_ns));
+    fprintf(out, "    pushes kept from the draw before (a family's generation unmoved): texture %llu, pixel state %llu\n",
+            (unsigned long long)g_tex_skips, (unsigned long long)g_pix_skips);
+    if (ge_check()) psp_ge_check_report(out);
     fprintf(out, "    PRIM by path: model %llu draws, CPU transform %llu (%.1f ms), through %llu (%.1f ms); after the draw %.1f ms; "
                  "3D kept by the CPU: screen-space %llu, kept back %llu, not triangles %llu, backend no %llu, no backend %llu; "
                  "%llu marks, about %.1f ms of them\n",
@@ -1980,6 +1996,15 @@ static int ge_check(void) {
 void psp_ge_check_report(FILE *out) {
     if (ge_check()) fprintf(out, "GE check: %llu compared, %llu different\n",
                             (unsigned long long)g_check_n, (unsigned long long)g_check_bad);
+}
+
+/* PSPRECOMP_GE_REPUSH=1 hands the texture and pixel state to the backend at
+ * every draw, as the code did before the families' generations existed: the
+ * off side of a one-run A/B of the saving. Off by default. */
+static int ge_repush(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("PSPRECOMP_GE_REPUSH"); on = e && *e && *e != '0'; }
+    return on;
 }
 
 /* ge_wvp split for ge_clip_sp, made again only when a matrix has changed. A
@@ -3623,6 +3648,39 @@ static void note_xs_command(uint32_t cmd) {
     if (!other[cmd & 0xFF]) g_xs_gen++;
 }
 
+/* Which of the states a draw pushes a command can change: the texture and
+ * clut binding (push_texture_state) or the pixel state (push_pixel_state).
+ * A command may name both -- FOGENABLE is read by both pushes -- and one that
+ * is named nowhere leaves both as they are. This is the same classification
+ * point as note_xf_command/note_xs_command, and like them it is only asked
+ * when the command's word is not the one already there. */
+enum { GE_PUSH_TEX = 1, GE_PUSH_PIXEL = 2 };
+static void note_push_command(uint32_t cmd) {
+    static uint8_t fam[256];
+    if (!fam[0x1E]) {
+        /* TEXMODE, TEXFORMAT, CLUTFORMAT, TEXFILTER, TEXWRAP, TEXLEVEL,
+         * TEXFUNC, TEXENVCOLOR, TEXLODSLOPE and TEXTUREMAPENABLE. */
+        static const uint8_t tex[] = { 0x1E, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD0 };
+        /* FOGENABLE, DTE, the blend and its tests, the stencil, CTE/CTEST/
+         * CREF/CMSK, LOE/LOP, PMSK1/2, SHADE, DITH1..4, ZTE/ZTST/ZMSK,
+         * CLEARMODE, FOGCOLOR and the viewport's scale and centre. */
+        static const uint8_t pixel[] = { 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x27, 0x28, 0x4C, 0x4D, 0x50,
+                                         0xCF, 0xD3, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF,
+                                         0xE0, 0xE1, 0xE6, 0xE7, 0xE8, 0xE9 };
+        for (unsigned i = 0; i < sizeof tex; i++) fam[tex[i]] |= GE_PUSH_TEX;
+        for (unsigned i = 0; i < sizeof pixel; i++) fam[pixel[i]] |= GE_PUSH_PIXEL;
+        /* TEXADDR0-7, TEXBUFWIDTH0-7 and CLUTADDR/UPPER; TEXSIZE0-7. */
+        for (int i = 0xA0; i <= 0xB1; i++) fam[i] |= GE_PUSH_TEX;
+        for (int i = 0xB8; i <= 0xBF; i++) fam[i] |= GE_PUSH_TEX;
+        /* VIEWPORTXSCALE..ZCENTER; DITH1..4. */
+        for (int i = 0x42; i <= 0x47; i++) fam[i] |= GE_PUSH_PIXEL;
+        for (int i = 0xE2; i <= 0xE5; i++) fam[i] |= GE_PUSH_PIXEL;
+    }
+    const uint8_t f = fam[cmd & 0xFF];
+    if (f & GE_PUSH_TEX)   g_tex_gen++;
+    if (f & GE_PUSH_PIXEL) g_pix_gen++;
+}
+
 /* The last part of psp_xform_state (PSP_MODEL_PLAIN). */
 static void fill_plain_state(psp_xform_state *xs, const ge_vlayout *vl) {
     /* Projection times view times world in plain floats: the GPU's arithmetic is that, and the
@@ -4314,86 +4372,125 @@ static void draw_prim_transformed(uint32_t type, uint32_t count, const ge_vlayou
 /* The backend state a draw depends on, pushed at draw time rather than on
  * every register write: the GE sets these in any order and only their value
  * at the draw matters. Shared by the vertex-array draws and the immediate
- * ones. */
-static void push_texture_state(int has_uv) {
-    psp_render_current()->set_clut(g_ge.clut_addr, (int)(g_ge.clut_raw & 3),
-                                   (int)((g_ge.clut_raw >> 2) & 0x1F),
-                                   (int)((g_ge.clut_raw >> 8) & 0xFF),
-                                   (int)(((g_ge.clut_raw >> 16) & 0x1F) << 4));
-    {
-        /* The two filter fields are handed over raw. Which one applies depends
-         * on the pixel-to-texel scale, which only the rasterizer can work out,
-         * so picking one here would be the interpreter guessing at a decision
-         * that is not its to make. */
-        psp_tex_state t = {
-            .addr       = has_uv ? g_ge.tex_addr : 0,
-            .stride     = g_ge.tex_stride,
-            .w          = (int)g_ge.tex_w,
-            .h          = (int)g_ge.tex_h,
-            .fmt        = (int)g_ge.tex_format,
-            .func       = (int)g_ge.tex_func,
-            .swizzled   = (int)g_ge.tex_swizzled,
-            .min_filter = (int)(g_ge.tex_filter & 7),
-            .mag_filter = (int)((g_ge.tex_filter >> 8) & 7),
-            .wrap_s     = (int)(g_ge.tex_wrap & 1),
-            .wrap_t     = (int)((g_ge.tex_wrap >> 8) & 1),
-            .tcc_rgba   = (int)g_ge.tex_tcc,
-            .color_double = (int)g_ge.tex_double,
-            .env        = g_ge.tex_env,
-            .max_level  = g_ge.tex_max_level,
-            .lod_mode   = g_ge.tex_lod_mode,
-            .lod_bias16 = g_ge.tex_lod_bias16,
-            .lod_slope  = g_ge.tex_lod_slope,
-        };
-        for (int L = 0; L < 8; L++) {
-            const tex_level_regs r = tex_level(L);
-            t.lv_addr[L] = *r.addr; t.lv_stride[L] = *r.stride;
-            t.lv_w[L] = (int)*r.w;  t.lv_h[L] = (int)*r.h;
-        }
-        if (has_uv && g_ge.tex_max_level > 0) g_draw_mip++;
-        psp_render_current()->set_texture(&t);
+ * ones.
+ *
+ * A family is handed over again only when a command that writes one of its
+ * registers has arrived since the last push (g_tex_gen, g_pix_gen): a game
+ * binds one texture and one pixel state across thousands of short draws, and
+ * the two pushes were a fifth of the frame's list time on the Vita. The copy
+ * the backend was given is kept, so PSPRECOMP_GE_CHECK can build the state
+ * afresh on the draws that skip and compare. */
+typedef struct {
+    uint32_t clut_addr, clut_raw;
+    psp_tex_state t;
+} ge_tex_push;
+
+static void texture_push_build(ge_tex_push *st, int has_uv) {
+    memset(st, 0, sizeof *st);
+    st->clut_addr = g_ge.clut_addr;
+    st->clut_raw  = g_ge.clut_raw;
+    psp_tex_state *t = &st->t;
+    /* The two filter fields are handed over raw. Which one applies depends
+     * on the pixel-to-texel scale, which only the rasterizer can work out,
+     * so picking one here would be the interpreter guessing at a decision
+     * that is not its to make. */
+    t->addr       = has_uv ? g_ge.tex_addr : 0;
+    t->stride     = g_ge.tex_stride;
+    t->w          = (int)g_ge.tex_w;
+    t->h          = (int)g_ge.tex_h;
+    t->fmt        = (int)g_ge.tex_format;
+    t->func       = (int)g_ge.tex_func;
+    t->swizzled   = (int)g_ge.tex_swizzled;
+    t->min_filter = (int)(g_ge.tex_filter & 7);
+    t->mag_filter = (int)((g_ge.tex_filter >> 8) & 7);
+    t->wrap_s     = (int)(g_ge.tex_wrap & 1);
+    t->wrap_t     = (int)((g_ge.tex_wrap >> 8) & 1);
+    t->tcc_rgba   = (int)g_ge.tex_tcc;
+    t->color_double = (int)g_ge.tex_double;
+    t->env        = g_ge.tex_env;
+    t->max_level  = g_ge.tex_max_level;
+    t->lod_mode   = g_ge.tex_lod_mode;
+    t->lod_bias16 = g_ge.tex_lod_bias16;
+    t->lod_slope  = g_ge.tex_lod_slope;
+    for (int L = 0; L < 8; L++) {
+        const tex_level_regs r = tex_level(L);
+        t->lv_addr[L] = *r.addr; t->lv_stride[L] = *r.stride;
+        t->lv_w[L] = (int)*r.w;  t->lv_h[L] = (int)*r.h;
     }
 }
 
-static void push_pixel_state_body(void);
-static void push_pixel_state(void) {
-    const uint64_t _s0 = ge_prof_now();
-    push_pixel_state_body();
-    if (g_prof_on > 0) { g_prof_px_end = ge_prof_now(); g_prof_m[PROF_PIXEL_STATE] += g_prof_px_end - _s0; }
-}
-static void push_pixel_state_body(void) {
+static void texture_push_send(const ge_tex_push *st) {
     const psp_render_backend *be = psp_render_current();
-    if (be->set_viewport) {
-        const float hx = g_tl.vp_set ? fabsf(g_tl.vp_xs) : GE_HALF_W;
-        const float hy = g_tl.vp_set ? fabsf(g_tl.vp_ys) : GE_HALF_H;
-        const float cx = g_tl.vp_set ? g_tl.vp_xc - g_tl.off_x : GE_HALF_W;
-        const float cy = g_tl.vp_set ? g_tl.vp_yc - g_tl.off_y : GE_HALF_H;
-        be->set_viewport(cx - hx, cy - hy, 2.0f * hx, 2.0f * hy);
-    }
-    {
-        /* Clear mode writes the clear values straight through: no blend, no
-         * alpha test, or the clear would be filtered by the state it is
-         * supposed to be resetting. */
-        psp_blend_state b = g_tl.blend;
-        b.write_colour = 1;
-        b.write_alpha  = g_tl.clear_mode ? g_tl.clear_stencil : 0;
-        if (g_tl.clear_mode) {
-            b.enable = 0; b.alpha_test = 0; b.stencil_test = 0;
-            b.write_colour = g_tl.clear_colour;
-            /* What a clear keeps and drops, from geprobe 5 scenes 29-32
-             * (fw 6.60), which clear one band each with a state on, on
-             * 8888, 5650, 5551 and 4444: blending, the logic op (XOR) and
-             * the colour and alpha tests (which the clear colour fails)
-             * change nothing, but dither and the pixel mask apply as to a
-             * draw. The dither matrix offsets the clear colour per pixel
-             * (0x80 under the extreme matrix reads 7D 7C 7F 7F ... on the
-             * first row of 8888), and PMSK1 keeps the colour bits it
-             * covers and PMSK2 the stencil bits (0xAB under 0xF0 on a
-             * stencil of 0 reads 0x0B, and on 5551 and 4444 the alpha
-             * field keeps its old value). */
-            b.colour_test = 0; b.logic_enable = 0;
+    be->set_clut(st->clut_addr, (int)(st->clut_raw & 3),
+                 (int)((st->clut_raw >> 2) & 0x1F),
+                 (int)((st->clut_raw >> 8) & 0xFF),
+                 (int)(((st->clut_raw >> 16) & 0x1F) << 4));
+    be->set_texture(&st->t);
+}
+
+static ge_tex_push g_tex_kept;
+static uint32_t g_tex_kept_gen;
+static const psp_render_backend *g_tex_kept_be;
+static int g_tex_kept_uv = -1;      /* -1: nothing pushed yet */
+
+static void push_texture_state(int has_uv) {
+    const psp_render_backend *be = psp_render_current();
+    if (g_tex_kept_uv == has_uv && g_tex_kept_gen == g_tex_gen && g_tex_kept_be == be &&
+        !ge_repush()) {
+        if (ge_check()) {
+            ge_tex_push fresh;
+            texture_push_build(&fresh, has_uv);
+            g_check_n++;
+            g_check_bad += memcmp(&fresh, &g_tex_kept, sizeof fresh) != 0;
         }
-        psp_render_current()->set_blend(&b);
+        g_tex_skips++;
+        return;
+    }
+    texture_push_build(&g_tex_kept, has_uv);
+    g_tex_kept_uv = has_uv; g_tex_kept_gen = g_tex_gen; g_tex_kept_be = be;
+    texture_push_send(&g_tex_kept);
+}
+
+/* The pixel state a draw hands over: the viewport, the blend and test state,
+ * the depth test and the fog. Built apart from the backend calls so the state
+ * kept can be compared with one built afresh (PSPRECOMP_GE_CHECK). */
+typedef struct {
+    float    vp[4];
+    psp_blend_state blend;
+    int      depth_on, depth_func, depth_write;
+    int      fog_on;
+    uint32_t fog_colour;
+} ge_pixel_push;
+
+static void pixel_push_build(ge_pixel_push *st) {
+    memset(st, 0, sizeof *st);
+    const float hx = g_tl.vp_set ? fabsf(g_tl.vp_xs) : GE_HALF_W;
+    const float hy = g_tl.vp_set ? fabsf(g_tl.vp_ys) : GE_HALF_H;
+    const float cx = g_tl.vp_set ? g_tl.vp_xc - g_tl.off_x : GE_HALF_W;
+    const float cy = g_tl.vp_set ? g_tl.vp_yc - g_tl.off_y : GE_HALF_H;
+    st->vp[0] = cx - hx; st->vp[1] = cy - hy;
+    st->vp[2] = 2.0f * hx; st->vp[3] = 2.0f * hy;
+    /* Clear mode writes the clear values straight through: no blend, no
+     * alpha test, or the clear would be filtered by the state it is
+     * supposed to be resetting. */
+    st->blend = g_tl.blend;
+    st->blend.write_colour = 1;
+    st->blend.write_alpha  = g_tl.clear_mode ? g_tl.clear_stencil : 0;
+    if (g_tl.clear_mode) {
+        st->blend.enable = 0; st->blend.alpha_test = 0; st->blend.stencil_test = 0;
+        st->blend.write_colour = g_tl.clear_colour;
+        /* What a clear keeps and drops, from geprobe 5 scenes 29-32
+         * (fw 6.60), which clear one band each with a state on, on
+         * 8888, 5650, 5551 and 4444: blending, the logic op (XOR) and
+         * the colour and alpha tests (which the clear colour fails)
+         * change nothing, but dither and the pixel mask apply as to a
+         * draw. The dither matrix offsets the clear colour per pixel
+         * (0x80 under the extreme matrix reads 7D 7C 7F 7F ... on the
+         * first row of 8888), and PMSK1 keeps the colour bits it
+         * covers and PMSK2 the stencil bits (0xAB under 0xF0 on a
+         * stencil of 0 reads 0x0B, and on 5551 and 4444 the alpha
+         * field keeps its old value). */
+        st->blend.colour_test = 0; st->blend.logic_enable = 0;
     }
     /* Clear mode bypasses the depth test as well as texturing, blending and the
      * alpha test. It is a blit of the clear values, so the comparison is forced
@@ -4411,11 +4508,49 @@ static void push_pixel_state_body(void) {
      * makes it a no-op exactly when it matters. This game runs GEQUAL and clears
      * to the near end, so every clear failed its own test and the depth buffer
      * was never cleared at all. */
-    psp_render_current()->set_depth(
-        g_tl.clear_mode ? 1 : g_tl.ztest_enable,
-        g_tl.clear_mode ? PSP_CMP_ALWAYS : g_tl.ztest_func,
-        g_tl.clear_mode ? g_tl.clear_z : !g_tl.zwrite_off);
-    psp_render_current()->set_fog(g_tl.fog_enable, g_tl.fog_colour_raw);
+    st->depth_on    = g_tl.clear_mode ? 1 : g_tl.ztest_enable;
+    st->depth_func  = g_tl.clear_mode ? PSP_CMP_ALWAYS : g_tl.ztest_func;
+    st->depth_write = g_tl.clear_mode ? g_tl.clear_z : !g_tl.zwrite_off;
+    st->fog_on      = g_tl.fog_enable;
+    st->fog_colour  = g_tl.fog_colour_raw;
+}
+
+static void pixel_push_send(const ge_pixel_push *st) {
+    const psp_render_backend *be = psp_render_current();
+    if (be->set_viewport) be->set_viewport(st->vp[0], st->vp[1], st->vp[2], st->vp[3]);
+    be->set_blend(&st->blend);
+    be->set_depth(st->depth_on, st->depth_func, st->depth_write);
+    be->set_fog(st->fog_on, st->fog_colour);
+}
+
+static ge_pixel_push g_pix_kept;
+static uint32_t g_pix_kept_gen;
+static const psp_render_backend *g_pix_kept_be;
+static int g_pix_kept_ok;
+
+static void push_pixel_state(void) {
+    const uint64_t _s0 = ge_prof_now();
+    const psp_render_backend *be = psp_render_current();
+    int sent = 0;
+    if (g_pix_kept_ok && g_pix_kept_gen == g_pix_gen && g_pix_kept_be == be && !ge_repush()) {
+        if (ge_check()) {
+            ge_pixel_push fresh;
+            pixel_push_build(&fresh);
+            g_check_n++;
+            g_check_bad += memcmp(&fresh, &g_pix_kept, sizeof fresh) != 0;
+        }
+        g_pix_skips++;
+    } else {
+        pixel_push_build(&g_pix_kept);
+        g_pix_kept_ok = 1; g_pix_kept_gen = g_pix_gen; g_pix_kept_be = be;
+        pixel_push_send(&g_pix_kept);
+        sent = 1;
+    }
+    /* The through path measures its part from here, pushed or not. */
+    if (g_prof_on > 0) {
+        g_prof_px_end = ge_prof_now();
+        if (sent) g_prof_m[PROF_PIXEL_STATE] += g_prof_px_end - _s0;
+    }
 }
 
 /* Immediate-mode vertices.
@@ -4536,6 +4671,7 @@ static void draw_prim(uint32_t type, uint32_t count) {
     g_ge.drawn_prims++;
 
     const int has_uv = g_ge.tex_enable && g_ge.tex_addr;
+    if (has_uv && g_ge.tex_max_level > 0) g_draw_mip++;
     const uint64_t _d1 = ge_prof_now();
     push_texture_state(has_uv);
     if (g_prof_on > 0) { const uint64_t _d2 = ge_prof_now(); g_prof_m[PROF_TEXTURE] += _d2 - _d1; g_prof_m[PROF_PRELUDE] += _d1 - _d0; }
@@ -5765,7 +5901,7 @@ static void run_list_body(ge_queue *q) {
          * data word goes to the next element, so set_register compares the element instead. */
         const uint32_t old_word = g_ge_cmd[cmd];
         g_ge_cmd[cmd] = word;
-        if (word != old_word && !matrix_data(cmd)) { note_xf_command(cmd); note_xs_command(cmd); }
+        if (word != old_word && !matrix_data(cmd)) { note_xf_command(cmd); note_xs_command(cmd); note_push_command(cmd); }
         g_ge_t += GE_COMMAND_UNITS;
 
         switch (cmd) {
@@ -6239,7 +6375,7 @@ void psp_ge_sync_backend(void) {
 void psp_ge_state_load(const void *buf) {
     memcpy(&g_tl, buf, sizeof g_tl);
     g_bone16_ok = 0;
-    g_xf_gen++; g_xs_gen++;
+    g_xf_gen++; g_xs_gen++; g_tex_gen++; g_pix_gen++;
     memcpy(&g_ge, (const uint8_t *)buf + sizeof g_tl, sizeof g_ge);
     /* The counters travel with the registers because they share a struct;
      * a replay should report what *it* drew, not what the capture did. */
@@ -6262,7 +6398,7 @@ static int ge_load(psp_state_reader *r, char *why, size_t size) {
     }
     /* Caches of the registers, rebuilt from them as needed. */
     g_bone16_ok = 0;
-    g_xf_gen++; g_xs_gen++;
+    g_xf_gen++; g_xs_gen++; g_tex_gen++; g_pix_gen++;
     memset(&g_light_eye_from, 0, sizeof g_light_eye_from);
     g_backend_stale = 1;
     return 0;
