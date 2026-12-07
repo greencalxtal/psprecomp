@@ -3862,6 +3862,252 @@ static uint32_t decode_model_batch(const ge_vlayout *vl, uint32_t first, uint32_
     return decoded;
 }
 
+/* ---- the model decode memo (T36) ----------------------------------------
+ *
+ * decode_model_gpu reads a draw's vertices from guest RAM and turns them into
+ * the backend's own vertex. Most draws re-submit a stream that has not changed
+ * since the last time it was decoded -- on the w01s03a run, 96 to 98 pct of
+ * them, with only 3.5 to 6.8 thousand distinct ranges per 2 s -- so the
+ * decoded result is kept and copied out instead of being worked out again.
+ *
+ * The memo is keyed on everything the decode reads:
+ *   - the guest range: the vertex span (count * stride, or up to the highest
+ *     index for an indexed draw) and the index span, with their write
+ *     generations. psp_mem_range_generation is the same answer the GPU
+ *     texture cache trusts for "these bytes changed" (gxm.c), and a range
+ *     whose generation is the one it had at its last decode has not been
+ *     written since;
+ *   - the vertex layout (vtype, stride, field offsets, weight format) and
+ *     the registers the values are scaled by (material colour, texture
+ *     coordinate transform), which change the output without touching
+ *     memory.
+ * The key struct is zeroed before it is filled, so comparing it whole is
+ * sound (no padding bytes are ever compared).
+ *
+ * PW_DECODE_MEMO=1 turns the memo on (off by default; the console A/B
+ * decides; "memo 0|1" of the control pipe does the same at run time),
+ * PW_DECODE_MEMO_BYTES sizes its arena of kept vertices (8 MiB by default)
+ * and PW_DECODE_MEMO_SLOTS its table (about one slot per 256 bytes of arena
+ * by default), and PW_DECODE_MEMO_CHECK=1 decodes every hit again and compares,
+ * as PSPRECOMP_GE_CHECK does for the draw state. PW_DECODE_MEMO_STATS=1
+ * reports, every 2 s, how many decodes read a range unchanged since its last
+ * decode and how many distinct ranges that took -- the measurement that
+ * decided this -- and the memo's hits and misses when it is on. */
+typedef struct {
+    /* the guest range and its generations */
+    uint32_t addr, size, iaddr, isize;
+    uint64_t gen, igen;
+    /* what else the decode reads */
+    uint32_t vtype, colour, tex_u, tex_v;
+    float    tex_scale_u, tex_offset_u, tex_scale_v, tex_offset_v;
+    int32_t  stride, pos_off, tex_off, col_off, norm_off, w_fmt, w_n, set_stride, morph_n, reuse;
+    uint32_t n, want_normal, weights;
+} decode_memo_key;
+
+typedef struct {
+    decode_memo_key key;
+    uint32_t off, bytes;     /* in the arena */
+} decode_memo_ent;
+
+/* PW_DECODE_MEMO's value, or what "memo 0|1" of the control pipe last set:
+ * -1 until either says something. */
+int psp_decode_memo = -1;
+static int g_memo_env = -1, g_memo_check_env = -1, g_memo_stats_env = -1;
+static decode_memo_ent *g_memo_tab;
+static uint32_t g_memo_slots;
+static uint8_t *g_memo_arena;
+static size_t g_memo_cap, g_memo_next;
+/* The entries the ring still holds, as (off << 32 | slot) by offset, made
+ * again when the ring wraps: the entries a lap's writes will overwrite, in
+ * the order they will be. */
+static uint64_t *g_memo_old;
+static uint32_t g_memo_oldn, g_memo_oldi;
+static uint64_t g_memo_hits, g_memo_misses, g_memo_bad, g_memo_clears;
+
+/* The measurement, independent of the memo being on: per range, the
+ * generations at its last decode. */
+typedef struct {
+    uint32_t addr, size, iaddr, isize;
+    uint64_t gen, igen;
+    uint32_t epoch;
+} decode_range_stat;
+static decode_range_stat *g_range_tab;
+static uint32_t g_range_slots, g_range_used, g_range_epoch = 1;
+static uint64_t g_range_decodes, g_range_same;
+static time_t g_last_report;
+
+static int env_flag(int *cache, const char *name) {
+    if (*cache < 0) {
+        const char *e = getenv(name);
+        *cache = e && *e && *e != '0';
+    }
+    return *cache;
+}
+
+static void memo_alloc(void) {
+    const char *e = getenv("PW_DECODE_MEMO_BYTES");
+    g_memo_cap = e && *e ? (size_t)strtoul(e, NULL, 0) : (size_t)8 << 20;
+    uint32_t slots = 1u << 12;
+    while (slots * 256u < g_memo_cap && slots < (1u << 16)) slots <<= 1;   /* about one slot per 256 bytes */
+    e = getenv("PW_DECODE_MEMO_SLOTS");
+    if (e && *e) slots = (uint32_t)strtoul(e, NULL, 0);
+    g_memo_slots = slots;
+    g_memo_tab = calloc(g_memo_slots, sizeof *g_memo_tab);
+    g_memo_arena = malloc(g_memo_cap);
+    g_memo_old = malloc(g_memo_slots * sizeof *g_memo_old);
+    g_last_report = time(NULL);
+    if (!g_memo_tab || !g_memo_arena || !g_memo_old) {
+        free(g_memo_tab); free(g_memo_arena); free(g_memo_old);
+        g_memo_tab = NULL; g_memo_arena = NULL; g_memo_old = NULL;
+        psp_decode_memo = 0;
+    }
+}
+
+static int memo_on(void) {
+    if (psp_decode_memo < 0) {
+        if (g_memo_env < 0) env_flag(&g_memo_env, "PW_DECODE_MEMO");
+        psp_decode_memo = g_memo_env;
+        g_last_report = time(NULL);
+    }
+    if (psp_decode_memo && !g_memo_tab) memo_alloc();
+    return psp_decode_memo && g_memo_tab;
+}
+static int memo_check(void) { return env_flag(&g_memo_check_env, "PW_DECODE_MEMO_CHECK"); }
+static int memo_stats_on(void) { return env_flag(&g_memo_stats_env, "PW_DECODE_MEMO_STATS"); }
+
+/* Over the key's first words -- the range, its generations, the vertex type and
+ * the count. The rest of the key is still compared on a slot match, so leaving
+ * it out of the hash only costs a slot shared by draws that differ there. */
+static uint32_t memo_hash(const decode_memo_key *k) {
+    const uint32_t *w = (const uint32_t *)k;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < 10; i++) h = (h ^ w[i]) * 16777619u;
+    return h;
+}
+
+static decode_memo_ent *memo_lookup(const decode_memo_key *k, uint32_t h) {
+    decode_memo_ent *e = &g_memo_tab[h & (g_memo_slots - 1)];
+    return e->bytes && memcmp(&e->key, k, sizeof *k) == 0 ? e : NULL;
+}
+
+static int memo_old_cmp(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* Keep a decoded draw. The arena is a ring of whole entries: at a wrap the
+ * entries still held are listed by offset, and each later write drops the ones
+ * it covers from the head of that list -- the ring overwrites oldest first, so
+ * the check is one entry, not the whole table. */
+static void memo_store(const decode_memo_key *k, uint32_t h, const psp_gpu_vertex *v, uint32_t n) {
+    const uint32_t bytes = n * (uint32_t)sizeof *v;
+    if (!g_memo_arena || !g_memo_old || bytes > g_memo_cap) return;
+    if (g_memo_next + bytes > g_memo_cap) {
+        g_memo_next = 0;
+        g_memo_clears++;
+        g_memo_oldn = 0;
+        for (uint32_t i = 0; i < g_memo_slots; i++)
+            if (g_memo_tab[i].bytes) g_memo_old[g_memo_oldn++] = (uint64_t)g_memo_tab[i].off << 32 | i;
+        qsort(g_memo_old, g_memo_oldn, sizeof *g_memo_old, memo_old_cmp);
+        g_memo_oldi = 0;
+    }
+    while (g_memo_oldi < g_memo_oldn) {
+        const uint64_t o = g_memo_old[g_memo_oldi];
+        decode_memo_ent *e = &g_memo_tab[(uint32_t)o];
+        if ((uint32_t)(o >> 32) >= g_memo_next + bytes) break;
+        if (e->off == (uint32_t)(o >> 32)) e->bytes = 0;   /* not replaced by a newer key */
+        g_memo_oldi++;
+    }
+    decode_memo_ent *e = &g_memo_tab[h & (g_memo_slots - 1)];
+    e->key = *k;
+    e->off = (uint32_t)g_memo_next;
+    e->bytes = bytes;
+    memcpy(g_memo_arena + g_memo_next, v, bytes);
+    g_memo_next += bytes;
+}
+
+/* Count a decode's input range against its last decode (the measurement),
+ * then compare generations; 1 when the range is unchanged. */
+static int range_unchanged(const decode_memo_key *k) {
+    if (!memo_stats_on()) return 0;
+    if (!g_range_tab) {
+        g_range_slots = 1u << 15;
+        g_range_tab = calloc(g_range_slots, sizeof *g_range_tab);
+        if (!g_range_tab) { g_memo_stats_env = 0; return 0; }
+    }
+    if (g_range_used * 4 >= g_range_slots * 3) {   /* nearly full: start over */
+        memset(g_range_tab, 0, (size_t)g_range_slots * sizeof *g_range_tab);
+        g_range_used = 0;
+    }
+    uint32_t h = (k->addr * 2654435761u) ^ (k->size * 2246822519u) ^ (k->iaddr * 3266489917u) ^ (k->isize * 668265263u);
+    decode_range_stat *e = NULL;
+    for (uint32_t probe = 0; probe < g_range_slots; probe++) {
+        decode_range_stat *c = &g_range_tab[(h + probe) & (g_range_slots - 1)];
+        if (!c->size) { e = c; break; }
+        if (c->addr == k->addr && c->size == k->size && c->iaddr == k->iaddr && c->isize == k->isize) { e = c; break; }
+    }
+    if (!e) return 0;
+    int same = 0;
+    g_range_decodes++;
+    if (e->size) same = e->gen == k->gen && e->igen == k->igen;
+    else g_range_used++;
+    if (same) g_range_same++;
+    e->addr = k->addr; e->size = k->size; e->iaddr = k->iaddr; e->isize = k->isize;
+    e->gen = k->gen; e->igen = k->igen; e->epoch = g_range_epoch;
+    return same;
+}
+
+static void memo_report(void) {
+    if (memo_stats_on() && g_range_tab) {
+        uint32_t distinct = 0;
+        for (uint32_t i = 0; i < g_range_slots; i++)
+            if (g_range_tab[i].size && g_range_tab[i].epoch == g_range_epoch) distinct++;
+        fprintf(stderr, "decode memo: %llu draws, %llu the same range unchanged since its last decode (%.1f pct), %llu distinct ranges",
+                (unsigned long long)g_range_decodes, (unsigned long long)g_range_same,
+                g_range_decodes ? 100.0 * (double)g_range_same / (double)g_range_decodes : 0.0,
+                (unsigned long long)distinct);
+        g_range_decodes = g_range_same = 0;
+        g_range_epoch++;
+    }
+    if (memo_on())
+        fprintf(stderr, "%skept vertices: %llu hits, %llu misses (%.1f pct hit), %llu wrong, %llu arena wraps",
+                memo_stats_on() && g_range_tab ? "; " : "decode memo: ",
+                (unsigned long long)g_memo_hits, (unsigned long long)g_memo_misses,
+                g_memo_hits + g_memo_misses ? 100.0 * (double)g_memo_hits / (double)(g_memo_hits + g_memo_misses) : 0.0,
+                (unsigned long long)g_memo_bad, (unsigned long long)g_memo_clears);
+    fprintf(stderr, "\n");
+    g_memo_hits = g_memo_misses = g_memo_bad = g_memo_clears = 0;
+}
+
+static void memo_maybe_report(void) {
+    const time_t now = time(NULL);
+    if (now - g_last_report < 2) return;
+    g_last_report = now;
+    memo_report();
+}
+
+/* Reading the clock costs a call (a system call on the console), so it is
+ * asked once per 256 decodes, not once per draw. */
+static uint32_t g_memo_tick;
+static void memo_tick(void) {
+    if (++g_memo_tick & 255) return;
+    memo_maybe_report();
+}
+
+/* PW_DECODE_MEMO_CHECK's compare: the fields of a vertex the backend reads.
+ * The weights are left unset by the decoder when the vertex format has none,
+ * and the backend then writes (a joining program) or ignores them, so they are
+ * compared only when the format has them. */
+static int memo_vertex_same(const psp_gpu_vertex *a, const psp_gpu_vertex *b, uint32_t n, int wfmt) {
+    for (uint32_t i = 0; i < n; i++) {
+        if (memcmp(a[i].pos, b[i].pos, sizeof a[i].pos) ||
+            memcmp(a[i].nrm, b[i].nrm, sizeof a[i].nrm) ||
+            a[i].rgba != b[i].rgba || a[i].u != b[i].u || a[i].v != b[i].v) return 0;
+        if (wfmt && memcmp(a[i].w, b[i].w, sizeof a[i].w)) return 0;
+    }
+    return 1;
+}
+
 /* decode_model_batch for a backend's model_reserve: a whole draw, written as the
  * GPU takes it (psp_gpu_vertex) straight into the backend's memory. The values are
  * those of decode_model_batch then the backend's own conversion: weights of
@@ -3878,12 +4124,14 @@ static uint32_t decode_model_gpu(const ge_vlayout *vl, uint32_t n, int want_norm
     const int stride = vl->stride;
     const int isz = VT_INDEX(vtype) == 1 ? 1 : VT_INDEX(vtype) == 2 ? 2 : 0;
     const uint8_t *vspan = NULL, *ispan = NULL;
-    uint32_t vspan_addr = 0;
+    uint32_t vspan_addr = 0, vspan_bytes = 0, ispan_bytes = 0;
     if (!isz) {
         vspan_addr = g_ge.vaddr;
-        vspan = (const uint8_t *)psp_mem_ptr(vspan_addr, n * (uint32_t)stride);
+        vspan_bytes = n * (uint32_t)stride;
+        vspan = (const uint8_t *)psp_mem_ptr(vspan_addr, vspan_bytes);
     } else {
-        ispan = (const uint8_t *)psp_mem_ptr(g_ge.iaddr, n * (uint32_t)isz);
+        ispan_bytes = n * (uint32_t)isz;
+        ispan = (const uint8_t *)psp_mem_ptr(g_ge.iaddr, ispan_bytes);
         if (ispan) {
             uint32_t hi = 0;
             for (uint32_t k = 0; k < n; k++) {
@@ -3891,13 +4139,56 @@ static uint32_t decode_model_gpu(const ge_vlayout *vl, uint32_t n, int want_norm
                 if (ix > hi) hi = ix;
             }
             vspan_addr = g_ge.vaddr;
-            vspan = (const uint8_t *)psp_mem_ptr(g_ge.vaddr, (hi + 1) * (uint32_t)stride);
+            vspan_bytes = (hi + 1) * (uint32_t)stride;
+            vspan = (const uint8_t *)psp_mem_ptr(vspan_addr, vspan_bytes);
         }
     }
     const uint32_t base_colour = current_colour();
     const int vertex_colour = vl->col_off >= 0 && VT_COLOR(vtype) >= 4;
     const uv_xform *ux = uv_xform_now();
     const int wfmt = weights ? vl->w_fmt : 0;
+    /* The memo, and the measurement behind it: the key is everything the
+     * decode reads, and a hit has the same bytes and the same state as the
+     * decode that filled it. Only the plain span path is kept; the per-vertex
+     * fallback is rare and its addresses are not one range. */
+    decode_memo_key key;
+    decode_memo_ent *hit = NULL;
+    uint32_t memo_hash_v = 0;
+    const int span_ok = vspan && (!isz || ispan);
+    const int memo = span_ok && (memo_on() || memo_stats_on());
+    if (memo) {
+        memset(&key, 0, sizeof key);
+        key.addr = vspan_addr; key.size = vspan_bytes;
+        key.iaddr = isz ? g_ge.iaddr : 0; key.isize = isz ? ispan_bytes : 0;
+        key.gen = psp_mem_range_generation(key.addr, key.size);
+        key.igen = key.isize ? psp_mem_range_generation(key.iaddr, key.isize) : 0;
+        key.vtype = vtype; key.stride = stride;
+        key.pos_off = vl->pos_off; key.tex_off = vl->tex_off;
+        key.col_off = vl->col_off; key.norm_off = vl->norm_off;
+        key.w_fmt = wfmt; key.w_n = wfmt ? vl->w_n : 0;
+        key.set_stride = vl->set_stride; key.morph_n = vl->morph_n;
+        key.reuse = psp_ge_reuse;      /* read_weights takes its fast paths by it */
+        key.colour = base_colour;
+        key.tex_scale_u = g_ge.tex_scale_u; key.tex_offset_u = g_ge.tex_offset_u;
+        key.tex_scale_v = g_ge.tex_scale_v; key.tex_offset_v = g_ge.tex_offset_v;
+        key.tex_u = g_ge.tex_w; key.tex_v = g_ge.tex_h;
+        key.n = n; key.want_normal = want_normal ? 1 : 0; key.weights = weights ? 1 : 0;
+        memo_hash_v = memo_hash(&key);
+        if (memo_stats_on()) range_unchanged(&key);
+        if (memo_on()) {
+            hit = memo_lookup(&key, memo_hash_v);
+            if (hit && !memo_check()) {
+                /* The decode's bookkeeping (note_colour, note_uv) is not put
+                 * back: both are set and range summaries, and a hit reads the
+                 * values the decode that filled the entry already noted. */
+                memcpy(out, g_memo_arena + hit->off, hit->bytes);
+                g_memo_hits++;
+                memo_tick();
+                return n;
+            }
+        }
+        memo_tick();
+    }
     uint32_t decoded = 0;
     for (; decoded < n; decoded++) {
         uint32_t a;
@@ -3936,6 +4227,15 @@ static uint32_t decode_model_gpu(const ge_vlayout *vl, uint32_t n, int want_norm
         }
         out[decoded] = m;
         note_colour(m.rgba);
+    }
+    if (memo && decoded == n) {
+        if (hit) {   /* PW_DECODE_MEMO_CHECK: the hit decoded again must agree */
+            g_memo_hits++;
+            g_memo_bad += !memo_vertex_same(out, (const psp_gpu_vertex *)(void *)(g_memo_arena + hit->off), n, wfmt);
+        } else {
+            g_memo_misses++;
+            memo_store(&key, memo_hash_v, out, n);
+        }
     }
     return decoded;
 }
