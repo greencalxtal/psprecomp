@@ -123,6 +123,12 @@ void psp_ge_profile_set(int level) {
 }
 int psp_ge_profile_level(void) { return g_prof_on; }
 
+/* W0: the guest's time inside the GE calls that can block, per thread. The
+ * counters live with the timeline, whose g_tl_in they check (see the block
+ * after g_ge_in_cb); the dump and the reset are reached from here. */
+static void dump_wait_profile(FILE *out);
+static void ge_wait_profile_reset(void);
+
 /* A screen coordinate onto the rasterizer's 1/16-pixel grid, floored. A cast
  * alone rounds toward zero, which puts -0.0625 on the wrong side of pixel 0. */
 static int fx16_floor(float f) {
@@ -923,11 +929,13 @@ void psp_ge_profile_reset(void) {
     g_vrep_n = g_vrep_hit = g_vrep_bone = 0;
     g_lset_n = g_lset_same = g_lv_n = g_lv_repeat = 0;
     memset(g_lv_lights, 0, sizeof g_lv_lights); memset(g_lv_kind, 0, sizeof g_lv_kind);
+    ge_wait_profile_reset();
 }
 void psp_ge_profile_dump(FILE *out) {
     if (g_prof_on <= 0) return;
     dump_transform_profile(out);
     dump_interpreter_profile(out);
+    dump_wait_profile(out);
     fprintf(out, "matrix products: %llu, the same as the one before: %llu; skinned: %llu, by weights that are not 0:",
             (unsigned long long)g_wvp_n, (unsigned long long)g_wvp_same, (unsigned long long)g_skin_n);
     for (int i = 0; i < 9; i++) fprintf(out, " %llu", (unsigned long long)g_skin_w[i]);
@@ -1060,6 +1068,7 @@ void psp_ge_dump_stats(FILE *out) {
         fprintf(out, "    transformed on the backend: %llu vertices\n", (unsigned long long)g_model_verts);
     if (g_prof_on > 0 && g_prof_verts) dump_transform_profile(out);
     if (g_prof_on > 0 && g_prof_lists) dump_interpreter_profile(out);
+    if (g_prof_on > 0) dump_wait_profile(out);
     if (g_ge.tex_addr || g_ge.tex_formats_seen) dump_texture_state(out);
     if (g_ge.drawn_prims)
         fprintf(out, "    drawn      %llu prims, vertex type 0x%06X"
@@ -5390,6 +5399,81 @@ static int g_tl_in;
  * call): a firmware call it makes does not start the timeline again inside it. */
 static int g_ge_in_cb;
 
+/* ---- the guest's time inside the GE calls that can block (W0) --------------
+ *
+ * Before the walk can move to a thread of its own (docs/ge_walker_cpu1.md,
+ * step 0), the ceiling has to be a number: how much of the frame the guest
+ * already spends blocked inside GE calls, which no threading can overlap with
+ * game code. Four pieces, counted per guest thread and per call, with the
+ * profile's clock:
+ *
+ *   Sync wait        all of ge_wait: hle_ListSync and hle_DrawSync waiting
+ *   EnQueue kick     the ge_kick() of enqueue: its 11 us window, handlers and all
+ *   UpdateStallAddr  all of hle_ListUpdateStallAddr after the id resolves
+ *   Continue         all of hle_Continue
+ *
+ * The walk inside them is part of the piece on purpose: with the walker on
+ * CPU1 the guest still waits for the walk to reach what it asked for (the kick
+ * window, the quiesce point), so the whole span is the wait. A call made from a
+ * handler is not counted (g_tl_in): the outer piece already holds its time.
+ * The marks are taken only while PSPRECOMP_GE_PROFILE is on; on the Vita one is
+ * a clock read (GE_PROF_TSC), so read the shares between the pieces, not the
+ * absolute milliseconds. The counts are written by guest threads, which the
+ * scheduler serialises; the dump reads them from the watch thread, advisory as
+ * the rest of the profile. */
+enum { GE_WAIT_SYNC, GE_WAIT_ENQ, GE_WAIT_UPD, GE_WAIT_CONT, GE_WAIT_KINDS };
+static const char *const GE_WAIT_NAME[GE_WAIT_KINDS] = {
+    "Sync wait", "EnQueue kick", "UpdateStallAddr", "Continue" };
+enum { GE_WAIT_THREADS = 8 };
+static struct {
+    uint32_t uid;
+    uint64_t tsc[GE_WAIT_KINDS];
+    uint64_t calls[GE_WAIT_KINDS];
+} g_ge_wait[GE_WAIT_THREADS];
+static int      g_ge_nwait;
+static uint64_t g_ge_wait_overflow;
+
+static uint64_t ge_wait_begin(void) {
+    if (g_prof_on <= 0 || g_tl_in) return 0;
+    return ge_prof_now();
+}
+static void ge_wait_end(int kind, uint64_t t0) {
+    if (!t0 || g_prof_on <= 0) return;
+    const uint64_t dt = ge_prof_now() - t0;
+    const uint32_t uid = psp_sched_current();
+    int i = 0;
+    while (i < g_ge_nwait && g_ge_wait[i].uid != uid) i++;
+    if (i == g_ge_nwait) {
+        if (g_ge_nwait >= GE_WAIT_THREADS) { g_ge_wait_overflow++; return; }
+        g_ge_wait[i].uid = uid;
+        g_ge_nwait++;
+    }
+    g_ge_wait[i].tsc[kind] += dt;
+    g_ge_wait[i].calls[kind]++;
+}
+static void ge_wait_profile_reset(void) {
+    memset(g_ge_wait, 0, sizeof g_ge_wait);
+    g_ge_nwait = 0;
+    g_ge_wait_overflow = 0;
+}
+static void dump_wait_profile(FILE *out) {
+    if (!g_ge_nwait && !g_ge_wait_overflow) return;
+    const double cyc_per_ns = prof_cyc_per_ns();
+    fprintf(out, "GE waits: the guest inside the calls that can block, per thread\n");
+    for (int i = 0; i < g_ge_nwait; i++) {
+        const char *name = g_ge_wait[i].uid ? psp_threadman_thread_name(g_ge_wait[i].uid) : "main";
+        fprintf(out, "    %-12s", name && name[0] ? name : "?");
+        for (int k = 0; k < GE_WAIT_KINDS; k++)
+            fprintf(out, "  %s %.1f ms/%llu", GE_WAIT_NAME[k],
+                    prof_ms((double)g_ge_wait[i].tsc[k], cyc_per_ns),
+                    (unsigned long long)g_ge_wait[i].calls[k]);
+        fprintf(out, "\n");
+    }
+    if (g_ge_wait_overflow)
+        fprintf(out, "    (%llu waits on threads beyond the %d-thread census)\n",
+                (unsigned long long)g_ge_wait_overflow, GE_WAIT_THREADS);
+}
+
 /* A SIGNAL or FINISH interrupt handler, called the way the firmware calls it:
  * (id, arg), id being the command's low 16 bits and arg the one registered
  * with sceGeSetCallback. geprobe step 26 (fw 6.60): SIGNAL 0x0E010044
@@ -6400,7 +6484,11 @@ static void enqueue(int head) {
     if (first) ge_release(0);
     /* Drawn now, if the lists ahead of it have been; seen on the clock. */
     ge_execute();
-    if (first) ge_kick();
+    if (first) {
+        const uint64_t w0 = ge_wait_begin();
+        ge_kick();
+        ge_wait_end(GE_WAIT_ENQ, w0);
+    }
     psp_clock_advance_to(start + GE_KICK_WINDOW_US);
     psp_ret(q->id);
 }
@@ -6411,6 +6499,7 @@ static void hle_ListEnQueueHead(void) { enqueue(1); }
 static void hle_ListUpdateStallAddr(void) {
     ge_queue *q = find_queue(psp_arg(0));
     if (!q) { psp_ret(SCE_KERNEL_ERROR_UNKNOWN_UID); return; }
+    const uint64_t w0 = ge_wait_begin();
     const int busy = ge_busy();
     q->stall = psp_arg(1) & 0x0FFFFFFCu;
     /* The words run inside the call, for the kick window, as EnQueue's do:
@@ -6424,6 +6513,7 @@ static void hle_ListUpdateStallAddr(void) {
         ge_execute();
         if (q == oldest_pending()) ge_kick();
     }
+    ge_wait_end(GE_WAIT_UPD, w0);
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
@@ -6557,6 +6647,7 @@ static void ge_kick(void) {
  * their times. */
 static void ge_wait(uint32_t through) {
     if (g_tl_in) return;
+    const uint64_t w0 = ge_wait_begin();
     ge_execute();
     g_tl_done_at = 0;
     ge_advance(UINT64_MAX, 0, 1, through);
@@ -6566,6 +6657,7 @@ static void ge_wait(uint32_t through) {
     else if (q && q->id <= through) stop = q->t_x;
     ge_clock_to(stop);
     if (g_ge_t <= stop) g_ge_t = ge_now();
+    ge_wait_end(GE_WAIT_SYNC, w0);
 }
 
 /* At every firmware call (hle.c): the guest catches up with the GE, to the
@@ -7249,6 +7341,7 @@ static void hle_Break(void) {
  * or about to be, it does nothing. Neither case, nor any error code, is
  * measured. */
 static void hle_Continue(void) {
+    const uint64_t w0 = ge_wait_begin();
     ge_queue *q = oldest_pending();
     if (q && q->paused) {
         q->paused = q->xpaused = 0;
@@ -7271,6 +7364,7 @@ static void hle_Continue(void) {
             q->cont_early = 1;
         }
     }
+    ge_wait_end(GE_WAIT_CONT, w0);
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
