@@ -1316,6 +1316,8 @@ void psp_ge_dump_stats(FILE *out) {
             (unsigned long long)g_ge.lists,
             (unsigned long long)g_ge.commands,
             (unsigned long long)g_ge.finishes);
+    /* the exit summary is the place every run reaches (PSPRECOMP_GE_CHECK=1 for the harness, M4) */
+    if (ge_check()) psp_ge_check_report(out);
     if (g_model_verts)
         fprintf(out, "    transformed on the backend: %llu vertices\n", (unsigned long long)g_model_verts);
     if (g_prof_on > 0 && g_prof_verts) dump_transform_profile(out);
