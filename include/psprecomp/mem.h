@@ -89,7 +89,12 @@ uint32_t psp_mem_mapped_span(uint32_t addr);
  * cache miss rather than stale data. A range that crosses a region's end or
  * runs into the module image is split by backing, as psp_mem_ptr maps it, and
  * its unmapped parts are skipped; a wholly unmapped range returns zero and
- * marking one does nothing. */
+ * marking one does nothing.
+ *
+ * Both are safe to call from another thread than the one writing (the GE
+ * walker does): the serial is read atomically and never tears, and a
+ * generation may lag a concurrent write -- what that means per reader is in
+ * mem.c's write-generations comment. */
 uint64_t psp_mem_write_serial(void);
 uint64_t psp_mem_range_generation(uint32_t addr, uint32_t size);
 void     psp_mem_mark_write(uint32_t addr, uint32_t size);
@@ -232,17 +237,21 @@ typedef struct {
 
 /* One new generation on the granules a store of `size` bytes at `off` touches
  * (at most two, as size <= 256). mem.c's stamp() is this function: the inline
- * store cannot drift from the out-of-line one. */
+ * store cannot drift from the out-of-line one. The serial is added to
+ * atomically because the GE walker on CPU1 reads it from another thread of the
+ * 32-bit A9, where a plain read-modify-write could lose an update (mem.c's
+ * write-generations comment is the whole story). */
 static inline void psp_mem_stamp_write(uint64_t *written, uint32_t off, uint32_t size,
                                        uint64_t *serial) {
-    uint64_t generation = *serial + 1;
-    generation += !generation;   /* zero is the pristine-memory generation */
-    *serial = generation;
+    uint64_t generation = __atomic_add_fetch(serial, 1, __ATOMIC_RELAXED);
+    /* zero is the pristine-memory generation */
+    if (!generation) generation = __atomic_add_fetch(serial, 1, __ATOMIC_RELAXED);
     written[off >> 8] = generation;
     written[(off + size - 1u) >> 8] = generation;
 }
 
 extern psp_mem_window psp_mem_ram_window, psp_mem_module_window;
+/* Only through __atomic_*: two threads touch it (mem.c's block comment). */
 extern uint64_t psp_mem_write_stamp;
 
 /* The window holding all `size` bytes at masked address `a` for a load

@@ -47,10 +47,37 @@ int psp_mem_inline_ab = 1;
  * to tie neighbouring PSP textures together, while the complete RAM + VRAM +
  * scratch tables cost a little over one MiB of zero-filled static storage.
  *
- * Guest execution is serialised by the scheduler's run token. The GE renderer
- * runs under that same token, so ordinary integers are sufficient here; making
- * every recompiled store atomic would buy no additional ordering and charge
- * the hottest path in the runtime for it. */
+ * With the GE walker on CPU1 the guest thread stamps its stores while the
+ * walker reads generations (docs/ge_walker_cpu1.md 2.10), on the Vita's 32-bit
+ * A9, where a plain 64-bit load or store is two 32-bit accesses. So every
+ * access to psp_mem_write_stamp goes through __atomic_*: a writer adds one, so
+ * two writers (the guest and the walker's own GE transfers, do_block_transfer)
+ * can never take the same generation -- a read-modify-write in two pieces
+ * would let them, and a cache that recorded one of the two would never see
+ * the other -- and a reader loads it whole, so a cache never records a serial
+ * that no write has reached. Relaxed is enough for that: atomicity, not
+ * ordering, is what was missing. The serial is a change token, not a fence: a
+ * reader that sees a new serial is not promised that every granule stamped
+ * before it is visible yet. Making the stamp a release and the read an
+ * acquire would promise that, at a DMB on every guest store; the A/B of
+ * ge_walker_cpu1.md 6.5 is what would show it is needed.
+ *
+ * A stale granule, per reader (a granule read is a plain 64-bit load and can
+ * lag the store that wrote it; a generation only ever grows):
+ *   - a texture cache (gxm.c gxm_texture, bind_texture and tex_find,
+ *     host/render_gl.c): it decodes or binds the old bytes one draw longer.
+ *     Visible, safe.
+ *   - a target import (gxm.c import): a CPU write to the target is missed and
+ *     the target keeps its old pixels until it is written again. A wrong
+ *     picture, bounded by the next write.
+ *   - the decode memo (hle/ge.c, decode_memo_key): it can serve vertices
+ *     decoded before a write. The one that is not safe; its check mode
+ *     (PSPRECOMP_GE_MEMO_CHECK) compares the bytes and is how it is caught.
+ *   - the present (gxm.c gxm_present): it can show the GPU's copy of a
+ *     framebuffer the CPU has since overwritten. One frame.
+ * The reverse -- a generation ahead of every write -- needs a 64-bit read
+ * torn across the high word: the atomic serial load rules it out for the
+ * serial, and for a granule it would take 2^32 writes between the halves. */
 enum { WRITE_GRANULE_SHIFT = 8, WRITE_GRANULE = 1 << WRITE_GRANULE_SHIFT };
 /* 8 is also what psp_mem_stamp_write (mem.h) shifts the offset by: it indexes
  * these same tables. */
@@ -147,11 +174,14 @@ static uint64_t *backing_piece(uint32_t a, uint32_t *off, uint64_t *stop) {
 }
 
 static uint64_t next_stamp(void) {
-    uint64_t stamp = ++psp_mem_write_stamp;
+    /* Atomic, not a plain ++: the GE walker on CPU1 may take a generation at
+     * the same time as this thread (see the block comment above). */
+    uint64_t stamp = __atomic_add_fetch(&psp_mem_write_stamp, 1, __ATOMIC_RELAXED);
     /* Zero is the pristine-memory generation. In practice wrapping a 64-bit
      * write count is unreachable; retaining the invariant still costs one
-     * branch and keeps the API honest. stamp() below does the same. */
-    if (!stamp) stamp = ++psp_mem_write_stamp;
+     * branch and keeps the API honest. psp_mem_stamp_write (mem.h) does the
+     * same. */
+    if (!stamp) stamp = __atomic_add_fetch(&psp_mem_write_stamp, 1, __ATOMIC_RELAXED);
     return stamp;
 }
 
@@ -205,7 +235,12 @@ static MEM_NOINLINE uint64_t walk_range(uint32_t addr, uint32_t size, int mark) 
     return result;
 }
 
-uint64_t psp_mem_write_serial(void) { return psp_mem_write_stamp; }
+uint64_t psp_mem_write_serial(void) {
+    /* One atomic load: on the A9 a plain 64-bit read is two, and a caller may
+     * record this serial (gxm.c's import does) and compare later generations
+     * against it -- a torn value could be ahead of every write. */
+    return __atomic_load_n(&psp_mem_write_stamp, __ATOMIC_RELAXED);
+}
 
 uint64_t psp_mem_range_generation(uint32_t addr, uint32_t size) {
     if (!size) return 0;
