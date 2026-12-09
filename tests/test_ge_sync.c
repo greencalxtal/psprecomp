@@ -37,6 +37,23 @@ static void finish(void) {
     CHECK(pixel(1) == 0xff && pixel(5) == 0xff00 && pixel(9) == 0xff0000);
 }
 static void signal_handler(void) { signal_calls++; }
+/* What each case left behind -- commands run, pixels drawn, the frame -- for
+ * the walker's leg to be compared with the inline one (leg 0). */
+enum { MAX_RECORDS = 64 };
+struct case_record { uint64_t commands, pixels, frame; };
+static struct case_record record[2][MAX_RECORDS];
+static unsigned records[2], leg;
+static uint64_t frame_hash(void) {
+    const uint8_t *p = psp_mem_ptr(FB, 480 * 272 * 4);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned i = 0; i < 480 * 272 * 4; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
+static void done_case(void) {
+    cases++;
+    if (records[leg] < MAX_RECORDS)
+        record[leg][records[leg]++] = (struct case_record){ psp_ge_command_count(), psp_ge_pixels(), frame_hash() };
+}
 static void vertex(unsigned i, unsigned x, unsigned y, uint32_t color) {
     uint32_t a = VERTS + i * 12;
     psp_write32(a, color);
@@ -128,7 +145,7 @@ static void queued(unsigned streaming, unsigned callbacks) {
     call(0xe0d68148, id, 0, 0);               /* completed list stays complete */
     CHECK(finish_calls == callbacks);
     check_pixels();
-    cases++;
+    done_case();
 }
 /* A SIGNAL that suspends (behaviour 1) holds the GE until its handler has
  * returned, so the handler's rewrite of the words behind it is what is drawn;
@@ -161,7 +178,7 @@ static void suspending(unsigned behaviour) {
     CHECK(pixel(1) == 0xff);
     CHECK(pixel(5) == (behaviour == 1 ? 0 : 0xff00));
     call(0x05db22ce, (uint32_t)cb, 0, 0);    /* sceGeUnsetCallback */
-    cases++;
+    done_case();
 }
 /* sceGeListEnQueueHead (uOFW's _sceGeListEnQueue with head set; not
  * measured): the list goes in front of every other, paused until
@@ -191,7 +208,7 @@ static void enqueue_head(void) {
     CHECK(call(0x4c06e472, 0, 0, 0) == 0);    /* sceGeContinue */
     call(0xb287bd61, 0, 0, 0);
     CHECK(pixel(1) == 0xff00);
-    cases++;
+    done_case();
 
     setup();
     vertex(8, 0, 0, 0xff00ff00u); vertex(9, 3, 3, 0xff00ff00u);
@@ -215,7 +232,7 @@ static void enqueue_head(void) {
     call(0xb287bd61, 0, 0, 0);
     CHECK(pixel(1) == 0xff);                 /* green, then red over it */
     CHECK(call(0x03444eb4, id_a, 1, 0) == 0x80000100u && call(0x03444eb4, id_c, 1, 0) == 0x80000100u);
-    cases++;
+    done_case();
 }
 /* The pool holds 64 lists (uOFW's; not measured). A full one gives up the
  * finished list queued first: a head list's id is below every other, but
@@ -238,7 +255,7 @@ static void reuse_oldest(void) {
     CHECK(call(0x03444eb4, ids[0], 1, 0) == 0x80000100u);
     CHECK(call(0x03444eb4, head, 1, 0) == 0 && call(0x03444eb4, ids[1], 1, 0) == 0);
     call(0xb287bd61, 0, 0, 0);
-    cases++;
+    done_case();
 }
 /* With every list still pending -- each held at its stall -- the 65th is
  * refused with SCE_ERROR_OUT_OF_MEMORY, as uOFW's _sceGeListEnQueue answers
@@ -255,7 +272,7 @@ static void pool_full(void) {
     CHECK(call(0xab49e76a, at, at, (uint32_t)-1) == 0x80000022u);
     call(0xb448ec0d, 1, 0, 0);                /* sceGeBreak(1) drops them all */
     psp_ge_reset();
-    cases++;
+    done_case();
 }
 /* sceGeGetCmd, sceGeGetMtx and sceGeGetStack, as uOFW reconstructs them
  * (not measured): the last word of each command run; a matrix as the 24-bit
@@ -293,7 +310,7 @@ static void get_state(void) {
     CHECK(call(0xe66cb92e, (uint32_t)-1, 0, 0) == 0 && call(0xe66cb92e, 0, BUF, 0) == 0x80000102u);
     call(0xb448ec0d, 1, 0, 0);
     (void)held;
-    cases++;
+    done_case();
 }
 /* sceGeListDeQueue (uOFW's; not measured): a list behind another, not yet
  * started, leaves the queue and never draws; the running list, a finished
@@ -335,7 +352,135 @@ static void dequeue(void) {
     call(0xe0d68148, p, 0, 0);                /* runs to the pause */
     CHECK(call(0x03444eb4, p, 1, 0) == 4 && call(0x5fb86ab0, p, 0, 0) == 0x80000021u);
     call(0xb448ec0d, 1, 0, 0);
-    cases++;
+    done_case();
+}
+/* Handlers that call sceGe from inside the timeline. The suspending SIGNAL's
+ * peeks its own list and releases the rest of it with UpdateStallAddr; the
+ * FINISH's enqueues another list. With a walker, each of those calls asks it
+ * for a walk while the walk that raised the handler is over, and the
+ * resumption after the SIGNAL is a walk of its own. */
+#define REENTRANT_SIGNAL 0x08840030u
+#define REENTRANT_FINISH 0x08840040u
+#define PAUSE_SIGNAL     0x08840050u
+static uint32_t reentrant_id, reentrant_end, reentrant_peek, reentrant_second;
+static void reentrant_signal(void) {
+    signal_calls++;
+    reentrant_peek = call(0x03444eb4, reentrant_id, 1, 0);
+    CHECK(call(0xe0d68148, reentrant_id, reentrant_end, 0) == 0);
+}
+static void reentrant_finish(void) {
+    finish_calls++;
+    if (finish_calls == 1) reentrant_second = call(0xab49e76a, DRAW_LIST, 0, (uint32_t)-1);
+}
+static void reentrant(void) {
+    setup();                                 /* vertices and a clear frame */
+    static const uint32_t draw[] = {
+        0x10080000, 0x9c000000, 0x9d0401e0, 0xd2000003, 0x1280011c,
+        0x01820030, 0x04060002,              /* blue rectangle */
+        0x0f000000, 0x0c000000,
+    };
+    for (unsigned i = 0; i < sizeof draw / sizeof draw[0]; i++) psp_write32(DRAW_LIST + 4 * i, draw[i]);
+    words = 0;
+    cmd(0x10080000); cmd(0x9c000000); cmd(0x9d0401e0); cmd(0xd2000003); cmd(0x1280011c);
+    cmd(0x01820000);
+    cmd(0x04060002);                         /* red rectangle */
+    cmd(0x0e010042); cmd(0x0c000000);         /* SIGNAL that suspends */
+    const uint32_t stall = LIST + 4 * words;
+    cmd(0x04060002);                         /* green, once the handler releases it */
+    cmd(0x0f000000); cmd(0x0c000000);
+    reentrant_end = LIST + 4 * words;
+    psp_write32(CALLBACK, REENTRANT_SIGNAL); psp_write32(CALLBACK + 4, 0);
+    psp_write32(CALLBACK + 8, REENTRANT_FINISH); psp_write32(CALLBACK + 12, 0);
+    const int cb = (int)call(0xa4fc06a4, CALLBACK, 0, 0);
+    CHECK(cb >= 0);
+    reentrant_peek = reentrant_second = 0;
+    /* Queued with nothing released, so that the handler knows the id. */
+    reentrant_id = call(0xab49e76a, LIST, LIST, (uint32_t)cb);
+    CHECK(call(0xe0d68148, reentrant_id, stall, 0) == 0);
+    call(0xb287bd61, 0, 0, 0);
+    CHECK(signal_calls == 1 && finish_calls == 1);
+    CHECK(reentrant_peek == 2);              /* DRAWING, held at its stall */
+    CHECK(reentrant_second < 0x80000000u);
+    CHECK(pixel(1) == 0xff && pixel(5) == 0xff00 && pixel(9) == 0xff0000);
+    CHECK(call(0x03444eb4, reentrant_id, 1, 0) == 0x80000100u);
+    call(0x05db22ce, (uint32_t)cb, 0, 0);
+    done_case();
+}
+/* A PAUSE whose own SIGNAL handler calls sceGeContinue: the walk has stopped
+ * at the pause's FINISH by then, and the pause never takes hold. */
+static void pause_signal(void) { signal_calls++; CHECK(call(0x4c06e472, 0, 0, 0) == 0); }
+static void pause_from_handler(void) {
+    setup();
+    words = 0;
+    cmd(0x10080000); cmd(0x9c000000); cmd(0x9d0401e0); cmd(0xd2000003); cmd(0x1280011c);
+    cmd(0x01820000);
+    cmd(0x04060002);                         /* red rectangle */
+    cmd(0x0e030042); cmd(0x0c000000);         /* SIGNAL PAUSE */
+    cmd(0x0f000000); cmd(0x0c000000);         /* the pause's FINISH and END */
+    cmd(0x04060002);                         /* green rectangle */
+    cmd(0x0f000000); cmd(0x0c000000);
+    psp_write32(CALLBACK, PAUSE_SIGNAL); psp_write32(CALLBACK + 4, 0);
+    psp_write32(CALLBACK + 8, 0); psp_write32(CALLBACK + 12, 0);
+    const int cb = (int)call(0xa4fc06a4, CALLBACK, 0, 0);
+    CHECK(cb >= 0);
+    const uint32_t id = call(0xab49e76a, LIST, 0, (uint32_t)cb);
+    call(0xb287bd61, 0, 0, 0);
+    CHECK(signal_calls == 1);
+    CHECK(pixel(1) == 0xff && pixel(5) == 0xff00);
+    CHECK(call(0x03444eb4, id, 1, 0) == 0x80000100u);
+    call(0x05db22ce, (uint32_t)cb, 0, 0);
+    done_case();
+}
+/* A thread's own hold does not stop the walk it asks for -- inline, the one
+ * it runs itself; with a walker, the one the walker runs for it. */
+static void own_hold(void) {
+    setup();
+    psp_ge_hold();
+    const uint32_t id = call(0xab49e76a, LIST, 0, (uint32_t)-1);
+    call(0xb287bd61, 0, 0, 0);
+    psp_ge_unhold();
+    check_pixels();
+    CHECK(call(0x03444eb4, id, 1, 0) == 0x80000100u);
+    done_case();
+}
+/* The walker stopped, walks are inline and it serves none; started again,
+ * it does. Each case begins with a reset, which a running walker survives. */
+static void stop_restart(void) {
+    const uint64_t before = psp_ge_walker_served();
+    psp_ge_walker_stop();
+    psp_ge_walker_stop();
+    CHECK(!psp_ge_walker_running());
+    queued(1, 1);
+    reentrant();
+    CHECK(psp_ge_walker_served() == before);
+    CHECK(psp_ge_walker_start() == 0 && psp_ge_walker_start() == 0);
+    CHECK(psp_ge_walker_running());
+    queued(1, 1);
+    reentrant();
+    CHECK(psp_ge_walker_served() > before);
+    psp_ge_reset();
+    CHECK(psp_ge_walker_running());
+}
+static void run_cases(void) {
+    for (unsigned streaming = 0; streaming < 2; streaming++)
+        for (unsigned callbacks = 0; callbacks < 2; callbacks++) queued(streaming, callbacks);
+    suspending(1);
+    suspending(2);
+    enqueue_head();
+    reuse_oldest();
+    pool_full();
+    get_state();
+    dequeue();
+    reentrant();
+    pause_from_handler();
+    own_hold();
+    gate();
+    done_case();
+    setup();
+    psp_ge_replay_list(LIST, 0, 0);
+    check_pixels();
+    CHECK(finish_calls == 0 && signal_calls == 0);
+    done_case();
 }
 static void environment(const char *key, const char *value) {
 #ifdef _WIN32
@@ -369,10 +514,27 @@ static void capture_lifetime(const char *path) {
         remove(path);                      /* synthetic test output */
     }
     check_pixels();
-    cases++;
+    done_case();
 }
+/* A reset from another thread while the walker is inside a walk: the reset is
+ * let in at a command boundary and waits for the request to finish, so it has
+ * to wake the walker it made stand aside. */
+static void reset_mid_walk(void) {
+    psp_ge_reset();
+    psp_write32(LIST, 0x10080000);                      /* BASE */
+    psp_write32(LIST + 4, 0x08000000 | ((LIST + 4) & 0xffffff));  /* JUMP here */
+    psp_os_thread asker;
+    CHECK(psp_os_thread_start(&asker, walk_loop, NULL, 1u << 20) == 0);
+    while (!psp_ge_command_count()) psp_os_sleep_until_ns(psp_os_mono_ns() + 10000);
+    psp_ge_reset();
+    psp_os_thread_join(&asker);
+}
+/* `walker`: every case inline, then again with the walker running, and the
+ * two legs compared case by case. */
 int main(int argc, char **argv) {
     if (argc > 2) return 2;
+    const int walker = argc == 2 && !strcmp(argv[1], "walker");
+    if (walker) argc = 1;
     if (argc == 2) {
         environment("PSPRECOMP_GE_CAPTURE", argv[1]);
         environment("PSPRECOMP_GE_CAPTURE_FRAME", "1");
@@ -388,24 +550,31 @@ int main(int argc, char **argv) {
     CHECK(psp_interrupt_set_module(0x08800000, 0x08900000, 0) == 0);
     psp_register(HANDLER, finish); psp_register(SIGNAL_HANDLER, signal_handler);
     psp_register(SIGNAL_REWRITE, rewriting_handler);
+    psp_register(REENTRANT_SIGNAL, reentrant_signal);
+    psp_register(REENTRANT_FINISH, reentrant_finish);
+    psp_register(PAUSE_SIGNAL, pause_signal);
     if (argc == 2) capture_lifetime(argv[1]);
-    else {
-        for (unsigned streaming = 0; streaming < 2; streaming++)
-            for (unsigned callbacks = 0; callbacks < 2; callbacks++) queued(streaming, callbacks);
-        suspending(1);
-        suspending(2);
-        enqueue_head();
-        reuse_oldest();
-        pool_full();
-        get_state();
-        dequeue();
-        gate();
-        cases++;
-        setup();
-        psp_ge_replay_list(LIST, 0, 0);
-        check_pixels();
-        CHECK(finish_calls == 0 && signal_calls == 0);
-        cases++;
+    else run_cases();
+    if (walker) {
+        leg = 1;
+        CHECK(!psp_ge_walker_running() && psp_ge_walker_served() == 0);
+        CHECK(psp_ge_walker_start() == 0 && psp_ge_walker_running());
+        run_cases();
+        CHECK(psp_ge_walker_served() > 0);
+        CHECK(records[1] == records[0]);
+        for (unsigned i = 0; i < records[0] && i < records[1]; i++)
+            if (memcmp(&record[0][i], &record[1][i], sizeof record[0][i])) {
+                failures++;
+                fprintf(stderr, "case %u: inline %llu commands %llu pixels frame %016llx, walker %llu %llu %016llx\n", i,
+                        (unsigned long long)record[0][i].commands, (unsigned long long)record[0][i].pixels,
+                        (unsigned long long)record[0][i].frame, (unsigned long long)record[1][i].commands,
+                        (unsigned long long)record[1][i].pixels, (unsigned long long)record[1][i].frame);
+            }
+        stop_restart();
+        reset_mid_walk();
+        printf("GE walker: %llu requests served\n", (unsigned long long)psp_ge_walker_served());
+        psp_ge_walker_stop();
+        CHECK(!psp_ge_walker_running());
     }
     psp_sched_reset(); psp_mem_free();
     printf("GE interior sync: %u cases, %u failures\n", cases, failures);

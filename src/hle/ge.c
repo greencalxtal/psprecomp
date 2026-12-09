@@ -808,13 +808,42 @@ static uint64_t g_ge_thread_overflow;
 static uint32_t g_ge_owner;
 uint32_t psp_ge_owner(void) { return g_ge_owner; }
 
-static void ge_note_thread(void) {
-    g_ge_owner = psp_sched_current();
+static unsigned long ge_host_thread(void) {
 #ifndef _WIN32
-    const unsigned long id = (unsigned long)pthread_self();
+    return (unsigned long)pthread_self();
 #else
-    const unsigned long id = (unsigned long)GetCurrentThreadId();
+    return (unsigned long)GetCurrentThreadId();
 #endif
+}
+
+/* The walker thread's state (docs/ge_walker_cpu1.md, 3.1; step 2), here for
+ * the census and the reset; what it does is with ge_execute. Every field is
+ * under g_ge_lock. */
+enum { GE_WK_EXECUTE = 1, GE_WK_LIST };
+static struct {
+    int       asked;     /* PSPRECOMP_GE_WALKER: start one at the first walk */
+    int       running;   /* a walker is serving requests */
+    int       stop;      /* psp_ge_walker_stop: end once nothing is pending */
+    int       own;       /* started by psp_ge_walker_start: joined by stop */
+    psp_os_thread thread;
+    uint64_t  posted;    /* requests asked for */
+    uint64_t  done;      /* requests finished; posted != done: one under way */
+    int       kind;      /* the request: GE_WK_EXECUTE, or GE_WK_LIST for `q` */
+    ge_queue *q;
+    uint32_t  owner;     /* the guest thread that asked, the GE's owner */
+    int       holding;   /* that thread's own holds, which the walk ignores */
+    unsigned long host;  /* the walker's host thread, for the census */
+    uint64_t  served;    /* requests it has walked, over every start */
+    uint64_t  starts;
+} g_wk;
+/* This host thread is the walker. */
+static PSP_THREAD_LOCAL int g_on_walker;
+
+static void ge_note_thread(void) {
+    /* On the walker, the guest thread that asked: what the inline walk would
+     * have named, and what safepoints still go by. */
+    g_ge_owner = g_on_walker ? g_wk.owner : psp_sched_current();
+    const unsigned long id = ge_host_thread();
     for (int i = 0; i < g_ge_nthreads; i++)
         if (g_ge_threads[i].id == id) { g_ge_threads[i].lists++; return; }
     if (g_ge_nthreads >= GE_MAX_THREADS) { g_ge_thread_overflow++; return; }
@@ -899,6 +928,14 @@ void psp_ge_unhold(void) {
 
 void psp_ge_reset(void) {
     ge_enter();
+    /* A walker stays, parked between requests: it keeps nothing of the
+     * structures across one, so a reset only waits for the one under way. */
+    while (g_wk.posted != g_wk.done) {
+        /* The walk may be standing aside for this very call (the gate): wake
+         * it, since a wait lets the lock go without ge_give's broadcast. */
+        psp_os_cond_broadcast(&g_ge_cond);
+        psp_os_cond_wait(&g_ge_cond, &g_ge_lock);
+    }
     memset(g_queue, 0, sizeof g_queue);
     g_ge_t = g_ge_back = 0;
     memset(g_ge_fifo, 0, sizeof g_ge_fifo);
@@ -931,7 +968,8 @@ void psp_ge_reset(void) {
     ge_leave();
 }
 
-void psp_ge_init(void) { psp_ge_reset(); ge_prof_init(); }
+static void ge_walker_from_env(void);
+void psp_ge_init(void) { psp_ge_reset(); ge_prof_init(); ge_walker_from_env(); }
 
 /* The TSC's rate over the run so far, for the profile's milliseconds. */
 static double prof_cyc_per_ns(void) {
@@ -1069,8 +1107,15 @@ static void dump_targets(FILE *out) {
     fprintf(out, "    GE driven by %d host thread(s)%s\n", g_ge_nthreads,
             g_ge_thread_overflow ? " (more than the census holds)" : "");
     for (int i = 0; i < g_ge_nthreads; i++)
-        fprintf(out, "      thread %lu: %llu list(s)\n", g_ge_threads[i].id,
-                (unsigned long long)g_ge_threads[i].lists);
+        fprintf(out, "      thread %lu: %llu list(s)%s\n", g_ge_threads[i].id,
+                (unsigned long long)g_ge_threads[i].lists,
+                g_wk.starts && g_ge_threads[i].id == g_wk.host ? " (the walker)" : "");
+    /* Advisory, as the rest of the report. */
+    if (g_wk.starts || g_wk.asked)
+        fprintf(out, "    GE walker: %llu request(s) served, synchronous, on host thread %lu, %s, %llu start(s)\n",
+                (unsigned long long)g_wk.served, g_wk.host,
+                g_wk.running ? "running" : g_wk.starts ? "stopped" : "never started",
+                (unsigned long long)g_wk.starts);
     int drawn_into = 0;
     for (int i = 0; i < g_ge.n_targets; i++)
         if (g_ge.targets[i].prims) drawn_into++;
@@ -5551,6 +5596,13 @@ static void dump_wait_profile(FILE *out) {
                 (unsigned long long)g_ge_wait_overflow, GE_WAIT_THREADS);
 }
 
+/* The walker runs no guest code and never moves the clock (step 2). */
+static void ge_off_walker(const char *what) {
+    if (!g_on_walker) return;
+    fprintf(stderr, "GE walker: %s reached on the walker thread, which runs no guest code\n", what);
+    abort();
+}
+
 /* A SIGNAL or FINISH interrupt handler, called the way the firmware calls it:
  * (id, arg), id being the command's low 16 bits and arg the one registered
  * with sceGeSetCallback. geprobe step 26 (fw 6.60): SIGNAL 0x0E010044
@@ -5567,6 +5619,7 @@ static void dump_wait_profile(FILE *out) {
  * (`pc`). A host that registers no module keeps the interrupted thread's
  * gp, as this did before. */
 static void ge_callback(int cbid, int finish, uint32_t id, uint32_t pc) {
+    ge_off_walker("a GE handler");
     if (cbid < 0 || cbid >= GE_MAX_CALLBACKS || !g_ge_cb[cbid].used) return;
     const uint32_t fn  = finish ? g_ge_cb[cbid].finish_func : g_ge_cb[cbid].signal_func;
     const uint32_t arg = finish ? g_ge_cb[cbid].finish_arg  : g_ge_cb[cbid].signal_arg;
@@ -5586,6 +5639,7 @@ static void ge_callback(int cbid, int finish, uint32_t id, uint32_t pc) {
 static void ge_clock_to(uint64_t at) {
     const uint64_t us = at / GE_UNITS_PER_US;
     if (us <= psp_clock_peek()) return;
+    ge_off_walker("a clock advance");
     const int locked = ge_drop();
     psp_clock_advance_to(us);
     ge_retake(locked);
@@ -5648,7 +5702,8 @@ static void ge_x_done(ge_queue *q, uint64_t start) {
  * which render_gl.c will not draw through from any other, and a save is
  * taken on it (safepoint.c). The handler runs on whichever thread took the
  * interrupt, so from any other the walk is handed to the GE's, parked
- * meanwhile. */
+ * meanwhile. With a walker (step 2) the hand-off stays: the GE's thread is
+ * then the one that asks the walker, so the owner is what it was inline. */
 static void ge_execute(void);
 static void ge_execute_entry(void) { ge_enter(); ge_execute(); ge_leave(); }
 static void ge_release(int was_busy);
@@ -6646,8 +6701,7 @@ static ge_queue *oldest_xpending(void) {
 /* Walk the lists, in id order -- the order hardware runs them -- as far as
  * their words are released: until one stalls, pauses or hangs, the queue is
  * empty, or g_ev is full. Nothing here waits on the clock. */
-static void ge_execute(void) {
-    if (g_ge_walking) return;
+static void ge_execute_here(void) {
     g_ge_xfull = 0;
     for (;;) {
         ge_queue *q = oldest_xpending();
@@ -6655,6 +6709,156 @@ static void ge_execute(void) {
         run_list(q);
         if (!q->xdone) break;     /* stalled, paused or hung: later lists wait */
     }
+}
+
+/* ---- the walker thread, synchronous (docs/ge_walker_cpu1.md, step 2) -------
+ *
+ * With a walker running, a walk is not done on the thread of the call that
+ * releases the words: that thread posts a request (ge_walk_elsewhere) and
+ * waits on g_ge_cond, the lock let go by the wait, until the walker has done
+ * it. The call then goes on as it did after an inline walk, so the guest sees
+ * what it saw, and the walker is idle whenever guest code runs. Waiting for
+ * less is step 3.
+ *
+ * The walker takes the lock as any thread does, holds it through the walk,
+ * and lets it go only to wait for work or at the gate, which works for it as
+ * it did inline. It walks with the asking thread's own holds counted as its
+ * own: a thread's hold does not stop the walk it asked for, as it did not
+ * stop the one it ran itself. The asking guest thread is the GE's owner
+ * (ge_note_thread), as it was inline, and ge_resume_suspended still hands the
+ * request to that thread; step 7 moves safepoints off the owner.
+ *
+ * Every path that walked inline comes here: ge_execute -- EnQueue,
+ * UpdateStallAddr, Continue, Break, DeQueue, Sync, the timeline's refill when
+ * g_ev had been full, a suspended list resumed, the drain at the frame
+ * boundary -- and psp_ge_replay_list. The walker never reaches a handler, a
+ * clock advance or the scheduler (ge_off_walker); none of those is on the
+ * walk's path. */
+enum { GE_WALKER_STACK = 8u << 20 };   /* the backend draws on it */
+
+static void ge_walker_main_locked(void) {
+    for (;;) {
+        if (g_wk.posted != g_wk.done) {
+            g_ge_holding = g_wk.holding;
+            if (g_wk.kind == GE_WK_LIST) run_list(g_wk.q);
+            else ge_execute_here();
+            g_ge_holding = 0;
+            g_wk.served++;
+            g_wk.done++;
+            psp_os_cond_broadcast(&g_ge_cond);
+            continue;
+        }
+        if (g_wk.stop) return;
+        psp_os_cond_wait(&g_ge_cond, &g_ge_lock);
+    }
+}
+
+void psp_ge_walker_main(void) {
+    ge_enter();
+    if (g_wk.running) { ge_leave(); return; }      /* one at a time */
+    g_on_walker = 1;
+    g_wk.running = 1;
+    g_wk.host = ge_host_thread();
+    g_wk.starts++;
+    psp_os_cond_broadcast(&g_ge_cond);
+    ge_walker_main_locked();
+    g_wk.running = g_wk.stop = 0;
+    g_on_walker = 0;
+    psp_os_cond_broadcast(&g_ge_cond);
+    ge_leave();
+}
+
+static void ge_walker_entry(void *arg) { (void)arg; psp_ge_walker_main(); }
+
+int psp_ge_walker_start(void) {
+    int rc = 0;
+    ge_enter();
+    if (!g_wk.running && !g_wk.own) {
+        if (psp_os_thread_start(&g_wk.thread, ge_walker_entry, NULL, GE_WALKER_STACK) == 0) {
+            g_wk.own = 1;
+            while (!g_wk.running) psp_os_cond_wait(&g_ge_cond, &g_ge_lock);
+        } else rc = -1;
+    }
+    ge_leave();
+    return rc;
+}
+
+/* Whatever is under way finishes first; the walker's thread ends. A walker
+ * started by the platform (psp_ge_walker_main on a thread of its own) returns
+ * from it; one started here is joined. Walks are inline again after this. */
+void psp_ge_walker_stop(void) {
+    ge_enter();
+    g_wk.asked = 0;
+    if (g_wk.running) {
+        g_wk.stop = 1;
+        psp_os_cond_broadcast(&g_ge_cond);
+        while (g_wk.running) psp_os_cond_wait(&g_ge_cond, &g_ge_lock);
+    }
+    const int own = g_wk.own;
+    psp_os_thread thread = g_wk.thread;
+    g_wk.own = 0;
+    ge_leave();
+    if (own) psp_os_thread_join(&thread);
+}
+
+int      psp_ge_walker_running(void) { ge_enter(); const int r = g_wk.running; ge_leave(); return r; }
+uint64_t psp_ge_walker_served(void)  { ge_enter(); const uint64_t n = g_wk.served; ge_leave(); return n; }
+
+/* PSPRECOMP_GE_WALKER=1: a walker is started at the first walk, on the PC
+ * host, so that a run of the game exercises it before the hosts start one
+ * themselves (steps 8 and 9). Not on the Vita: its walker is a thread the
+ * port makes on CPU1 (step 9). */
+static void ge_walker_from_env(void) {
+    const char *e = getenv("PSPRECOMP_GE_WALKER");
+    if (!e || !*e || *e == '0') return;
+#ifdef __vita__
+    fprintf(stderr, "GE walker: PSPRECOMP_GE_WALKER is not read on the Vita; its walker comes with step 9\n");
+#else
+    ge_enter();
+    g_wk.asked = 1;
+    ge_leave();
+#endif
+}
+
+/* Started from the first walk rather than from psp_ge_init, so that the
+ * backend has been chosen. The GL backend draws only from the thread that
+ * holds its context, which a walker is not. */
+static void ge_walker_launch(void) {
+    g_wk.asked = 0;
+    const char *name = psp_render_current()->name;
+    if (name && !strncmp(name, "gl", 2)) {
+        fprintf(stderr, "GE walker: not started: the %s backend draws only on the thread that holds its context\n", name);
+        return;
+    }
+    if (psp_ge_walker_start() != 0) fprintf(stderr, "GE walker: could not start its thread\n");
+    else fprintf(stderr, "GE walker: on, synchronous, host thread %lu\n", g_wk.host);
+}
+
+/* Have the walker do this walk; nonzero if it was done there. Zero: walk here
+ * -- no walker, or this is it. */
+static int ge_walk_elsewhere(int kind, ge_queue *q) {
+    if (g_on_walker) return 0;
+    ge_enter();
+    if (!g_wk.running && g_wk.asked) ge_walker_launch();
+    if (!g_wk.running) { ge_leave(); return 0; }
+    /* One under way, met through the gate from another thread: the inline
+     * walk returned at once there (g_ge_walking), and so does this. */
+    if (g_wk.posted != g_wk.done) { ge_leave(); return 1; }
+    g_wk.kind = kind;
+    g_wk.q = q;
+    g_wk.owner = psp_sched_current();
+    g_wk.holding = g_ge_holding;
+    const uint64_t ticket = ++g_wk.posted;
+    psp_os_cond_broadcast(&g_ge_cond);
+    while (g_wk.done < ticket) psp_os_cond_wait(&g_ge_cond, &g_ge_lock);
+    ge_leave();
+    return 1;
+}
+
+static void ge_execute(void) {
+    if (g_ge_walking) return;
+    if (ge_walk_elsewhere(GE_WK_EXECUTE, NULL)) return;
+    ge_execute_here();
 }
 
 /* Whether the GE is still busy, as the guest's clock sees it: there are
@@ -7347,7 +7551,7 @@ void psp_ge_replay_list(uint32_t list, uint32_t stall, uint32_t base) {
     q->base = base;
     q->origin = list & ~3u;
     g_ge.lists++;
-    run_list(q);
+    if (!g_ge_walking && !ge_walk_elsewhere(GE_WK_LIST, q)) run_list(q);
     ge_leave();
 }
 

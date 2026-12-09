@@ -78,6 +78,8 @@ add_executable(test_ge_sync test_ge_sync.c)
 target_link_libraries(test_ge_sync PRIVATE psprecomp)
 add_test(NAME ge_sync COMMAND test_ge_sync)
 add_test(NAME ge_sync_capture COMMAND test_ge_sync sync-capture.gcap)
+add_test(NAME ge_sync_walker COMMAND test_ge_sync walker)
+set_tests_properties(ge_sync ge_sync_walker PROPERTIES TIMEOUT 60)
 
 add_executable(test_texture_upload test_texture_upload.c)
 target_link_libraries(test_texture_upload PRIVATE psprecomp)
