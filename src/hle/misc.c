@@ -773,6 +773,14 @@ static uint32_t ctrl_merge(uint8_t *out_ax, uint8_t *out_ay) {
     psp_ctrl_replay_step(g_ctrl_polls, us);
     ramsnap_step(g_ctrl_polls);
 
+    /* The replay stopwatch (PLAN, M1): every 256 polls, the poll count and the
+     * wall clock in us. A replay passes the same marks in every run, so two
+     * logs pair mark by mark (scripts/log_summary.py --pair). Wall time, not
+     * guest time: the question is how long the host took to reach the mark. */
+    if ((g_ctrl_polls & 255u) == 0)
+        fprintf(stderr, "replay mark %u %llu\n", g_ctrl_polls,
+                (unsigned long long)(psp_os_mono_ns() / 1000u));
+
     /* The merge. Buttons OR; the stick belongs to whoever last claimed it.
      * PSPRECOMP_REPLAY_LIVE=0 keeps the host lane out of a scenario's run
      * altogether: a controller left plugged in idles a few counts off centre,
