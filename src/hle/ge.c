@@ -861,6 +861,9 @@ static int g_wk_active_pub;
 static void wk_publish(void) {
     __atomic_store_n(&g_wk_active_pub, ge_wk_active(), __ATOMIC_RELEASE);
 }
+/* The walker's mode, which PSPRECOMP_GE_WALKER selects: a walker runs, or one
+ * was asked for and starts at the next walk. Under the lock. */
+static int ge_walker_mode(void) { return g_wk.running || g_wk.asked; }
 
 static void ge_note_thread(void) {
     /* On the walker, the guest thread that asked: what the inline walk would
@@ -7748,14 +7751,21 @@ static void view_log_frame_mark(void) {
  * wait, and it must be safe where no thread holds the token. */
 void psp_ge_drain_all(void) {
     ge_enter();
+    /* The drain takes the hold (docs/ge_walker_cpu1.md, 3.5; step 4): the
+     * walker is parked at a command boundary across the timeline and the
+     * rewind below, so a walk asked for from a handler meanwhile cannot move
+     * the times being rewound, nor touch the backend before the present. The
+     * walk under way still finishes (ge_quiesce). Only in walker mode: inline
+     * there is nothing to park, and the path stays exactly what it was. The
+     * hold is released here until step 5 keeps it across the present. */
+    const int walker = ge_walker_mode();
+    if (walker) psp_ge_hold();
     if (!g_tl_in) {
         ge_execute();
         ge_advance(UINT64_MAX, 0, 0, UINT32_MAX);
         /* With a walker, the whole walk, as inline: the timeline may stop at
          * a held handler with lists still to walk, and the times are rewound
-         * below. This is the drain's synchronous fallback until step 4 holds
-         * the walker across the present; meanwhile nothing can ask it for a
-         * walk between here and the present, which runs on this thread. */
+         * below. */
         ge_quiesce();
         /* Not a wait: what the GE did here cost no time, as before the GE
          * was timed. */
@@ -7767,6 +7777,7 @@ void psp_ge_drain_all(void) {
     }
     cap_frame_boundary();
     view_log_frame_mark();
+    if (walker) psp_ge_unhold();
     ge_leave();
 }
 
