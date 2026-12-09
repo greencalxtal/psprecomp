@@ -7,6 +7,7 @@
 #include "psprecomp/interrupt.h"
 #include "psprecomp/sched.h"
 #include "psprecomp/os.h"
+#include "psprecomp/clock.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,10 +38,12 @@ static void finish(void) {
     CHECK(pixel(1) == 0xff && pixel(5) == 0xff00 && pixel(9) == 0xff0000);
 }
 static void signal_handler(void) { signal_calls++; }
-/* What each case left behind -- commands run, pixels drawn, the frame -- for
- * the walker's leg to be compared with the inline one (leg 0). */
+/* What each case left behind -- commands run, pixels drawn, the frame, the
+ * guest clock, and a value of the case's own -- for the walker's leg to be
+ * compared with the inline one (leg 0). */
 enum { MAX_RECORDS = 64 };
-struct case_record { uint64_t commands, pixels, frame; };
+struct case_record { uint64_t commands, pixels, frame, clock, value; };
+static uint64_t case_value, case_t0;
 static struct case_record record[2][MAX_RECORDS];
 static unsigned records[2], leg;
 static uint64_t frame_hash(void) {
@@ -52,7 +55,10 @@ static uint64_t frame_hash(void) {
 static void done_case(void) {
     cases++;
     if (records[leg] < MAX_RECORDS)
-        record[leg][records[leg]++] = (struct case_record){ psp_ge_command_count(), psp_ge_pixels(), frame_hash() };
+        record[leg][records[leg]++] = (struct case_record){ psp_ge_command_count(), psp_ge_pixels(), frame_hash(),
+                                                            psp_clock_peek() - case_t0, case_value };
+    case_value = 0;
+    case_t0 = psp_clock_peek();
 }
 static void vertex(unsigned i, unsigned x, unsigned y, uint32_t color) {
     uint32_t a = VERTS + i * 12;
@@ -443,6 +449,9 @@ static void own_hold(void) {
     CHECK(call(0x03444eb4, id, 1, 0) == 0x80000100u);
     done_case();
 }
+/* Nor one it waits for: a hold taken after the walk was asked for, then a
+ * Sync, which waits for the walker (step 3). */
+static void hold_then_wait(void);
 /* The walker stopped, walks are inline and it serves none; started again,
  * it does. Each case begins with a reset, which a running walker survives. */
 static void stop_restart(void) {
@@ -461,7 +470,222 @@ static void stop_restart(void) {
     psp_ge_reset();
     CHECK(psp_ge_walker_running());
 }
+/* ---- the asynchronous walker's waits (docs/ge_walker_cpu1.md, step 3) ----
+ *
+ * Long lists, so that with a walker the calls return while it still walks:
+ * runs of NOPs (0.1 us of GE time each) between the drawing, at LONG_LIST. */
+#define LONG_LIST 0x08a00000u
+#define LONG_NOPS 200000u
+static unsigned long_words;
+static void lcmd(uint32_t word) { psp_write32(LONG_LIST + 4 * long_words++, word); }
+static void long_header(void) {
+    long_words = 0;
+    lcmd(0x10080000); lcmd(0x9c000000); lcmd(0x9d0401e0); lcmd(0xd2000003); lcmd(0x1280011c);
+    lcmd(0x01820000);                         /* VADDR: red, green, blue, white */
+}
+static void long_nops(unsigned n) { for (unsigned i = 0; i < n; i++) lcmd(0); }
+static void long_finish(void) { lcmd(0x0f000000); lcmd(0x0c000000); }
+#define LOOP_LIST 0x08811800u
+static void loop_list(void) {
+    psp_write32(LOOP_LIST, 0x10080000);                         /* BASE */
+    psp_write32(LOOP_LIST + 4, 0x08000000 | ((LOOP_LIST + 4) & 0xffffff));   /* JUMP here */
+}
+/* The kick wait returns at the window, the list still walking: EnQueue
+ * returns at its start plus 11 us of GE time, whatever the walk has left. The
+ * list jumps to itself, so its walk is its whole budget of commands; a Sync
+ * then waits for it and returns (its list is not done), and sceGeBreak drops
+ * it. The clock is the same both ways. */
+/* Calls seen to return with the walker still walking: a matter of host
+ * timing for each, so only their total is checked (at least one). */
+static unsigned async_seen;
+static void kick_window(void) {
+    psp_ge_reset();
+    memset(psp_mem_ptr(FB, 480 * 272 * 4), 0, 480 * 272 * 4);
+    loop_list();
+    const uint64_t t0 = psp_clock_peek();
+    const uint32_t id = call(0xab49e76a, LOOP_LIST, 0, (uint32_t)-1);
+    const uint64_t at_return = psp_clock_peek() - t0;
+    const uint64_t walked = psp_ge_command_count();
+    CHECK(id < 0x80000000u);
+    if (psp_ge_walker_running()) async_seen += walked < 1u << 22;   /* returned with the walk under way */
+    else CHECK(walked == 1u << 22);
+    CHECK(call(0x03444eb4, id, 1, 0) == 2);   /* DRAWING */
+    CHECK(call(0xb287bd61, 0, 0, 0) == 0);    /* returns, the list is not done */
+    CHECK(psp_ge_command_count() == 2u << 22); /* a budget for the kick, one for the Sync */
+    CHECK(call(0x03444eb4, id, 1, 0) == 2);
+    CHECK(call(0xb448ec0d, 1, 0, 0) == 0);    /* sceGeBreak(1) */
+    call(0xb287bd61, 0, 0, 0);
+    case_value = at_return;
+    done_case();
+}
+/* A Sync on a list held at its stall, with the walk of what comes before the
+ * stall still under way: it waits for the walk to reach the stall and returns
+ * -- the list stays DRAWING -- and does not wait for words never released. */
+static void sync_stalled(void) {
+    setup();                                  /* vertices and a clear frame */
+    long_header();
+    lcmd(0x04060002);                         /* red */
+    long_nops(LONG_NOPS);
+    lcmd(0x04060002);                         /* green */
+    const uint32_t stall = LONG_LIST + 4 * long_words;
+    lcmd(0x04060002);                         /* blue, behind the stall */
+    long_finish();
+    const uint32_t id = call(0xab49e76a, LONG_LIST, stall, (uint32_t)-1);
+    CHECK(call(0x03444eb4, id, 0, 0) == 2);   /* ListSync(wait): held at its stall */
+    CHECK(pixel(1) == 0xff && pixel(5) == 0xff00 && pixel(9) == 0);
+    CHECK(call(0xb287bd61, 0, 0, 0) == 0);    /* DrawSync(wait) returns too */
+    CHECK(call(0xb287bd61, 1, 0, 0) == 2);
+    CHECK(call(0xe0d68148, id, 0, 0) == 0);   /* the rest */
+    call(0xb287bd61, 0, 0, 0);
+    CHECK(pixel(9) == 0xff0000);
+    CHECK(call(0x03444eb4, id, 1, 0) == 0x80000100u);
+    done_case();
+}
+/* Handlers on a long list, delivered at firmware calls as the clock gets to
+ * them (psp_ge_tick: held, then run at the next call), while the walker is
+ * still ahead or behind: each runs at the same guest time both ways. */
+static uint64_t tick_at[4];
+static unsigned tick_n;
+static void tick_signal(void) { if (tick_n < 4) tick_at[tick_n] = psp_clock_peek(); tick_n++; }
+#define TICK_SIGNAL 0x08840060u
+static void tick_handlers(void) {
+    setup();
+    long_header();
+    for (unsigned i = 0; i < 3; i++) {
+        lcmd(0x04060002);                     /* red, green, blue */
+        lcmd(0x0e020040 | i); lcmd(0x0c000000);   /* SIGNAL that does not suspend */
+        long_nops(LONG_NOPS / 4);
+    }
+    long_finish();
+    psp_write32(CALLBACK, TICK_SIGNAL); psp_write32(CALLBACK + 4, 0);
+    psp_write32(CALLBACK + 8, 0); psp_write32(CALLBACK + 12, 0);
+    const int cb = (int)call(0xa4fc06a4, CALLBACK, 0, 0);
+    CHECK(cb >= 0);
+    tick_n = 0;
+    const uint32_t id = call(0xab49e76a, LONG_LIST, 0, (uint32_t)cb);
+    unsigned peeks = 0;
+    while (call(0x03444eb4, id, 1, 0) != 0 && peeks < 1000000) peeks++;
+    CHECK(tick_n == 3);
+    CHECK(pixel(1) == 0xff && pixel(5) == 0xff00 && pixel(9) == 0xff0000);
+    call(0xb287bd61, 0, 0, 0);
+    call(0x05db22ce, (uint32_t)cb, 0, 0);
+    if (getenv("GE_SYNC_DEBUG"))
+        fprintf(stderr, "tick_handlers leg %u: %u peeks, handlers at %llu %llu %llu (from %llu)\n", leg, peeks,
+                (unsigned long long)tick_at[0], (unsigned long long)tick_at[1], (unsigned long long)tick_at[2],
+                (unsigned long long)case_t0);
+    case_value = peeks ^ (tick_at[0] - case_t0) << 20 ^ (tick_at[1] - case_t0) << 40 ^ (tick_at[2] - case_t0) << 50;
+    /* No handler: nothing makes the walk stop for the guest, so the firmware
+     * calls' look at the timeline (psp_ge_tick) meets the walker under way,
+     * and the list reads done at the same call both ways. */
+    const uint32_t id2 = call(0xab49e76a, LONG_LIST, 0, (uint32_t)-1);
+    unsigned peeks2 = 0;
+    while (call(0x03444eb4, id2, 1, 0) != 0 && peeks2 < 1000000) peeks2++;
+    if (getenv("GE_SYNC_DEBUG")) fprintf(stderr, "tick_handlers leg %u: %u peeks without handlers\n", leg, peeks2);
+    CHECK(peeks2 > 0 && peeks2 < 1000000);
+    call(0xb287bd61, 0, 0, 0);
+    case_value ^= (uint64_t)peeks2 << 32;
+    done_case();
+}
+/* sceGeContinue on a paused list with a long tail: the kick wait returns
+ * while the tail is walked, and the Sync after it waits for the rest. */
+static void continue_long(void) {
+    setup();
+    long_header();
+    lcmd(0x0e030042); lcmd(0x0c000000);       /* SIGNAL PAUSE */
+    lcmd(0x0f000000); lcmd(0x0c000000);       /* the pause's FINISH and END */
+    long_nops(LONG_NOPS);
+    lcmd(0x04060002);                         /* red */
+    long_finish();
+    const uint32_t id = call(0xab49e76a, LONG_LIST, 0, (uint32_t)-1);
+    CHECK(call(0x03444eb4, id, 1, 0) == 4);   /* PAUSED */
+    CHECK(call(0x4c06e472, 0, 0, 0) == 0);
+    const uint64_t walked = psp_ge_command_count();
+    if (psp_ge_walker_running()) async_seen += walked < 12 + LONG_NOPS;   /* the tail under way */
+    else CHECK(walked == 12 + LONG_NOPS);
+    call(0xb287bd61, 0, 0, 0);
+    CHECK(pixel(1) == 0xff);
+    CHECK(call(0x03444eb4, id, 1, 0) == 0x80000100u);
+    done_case();
+}
+/* A PAUSE whose own signal handler calls sceGeContinue, its FINISH far behind
+ * the SIGNAL: with a walker the handler still finds the walk where the inline
+ * one left it (at the pause's FINISH), and the pause never takes hold. */
+static void psig_long(void) {
+    setup();
+    long_header();
+    lcmd(0x04060002);                         /* red */
+    lcmd(0x0e030042); lcmd(0x0c000000);       /* SIGNAL PAUSE */
+    long_nops(LONG_NOPS);
+    lcmd(0x0f000000); lcmd(0x0c000000);       /* the pause's FINISH and END */
+    lcmd(0x04060002);                         /* green */
+    long_finish();
+    psp_write32(CALLBACK, PAUSE_SIGNAL); psp_write32(CALLBACK + 4, 0);
+    psp_write32(CALLBACK + 8, 0); psp_write32(CALLBACK + 12, 0);
+    const int cb = (int)call(0xa4fc06a4, CALLBACK, 0, 0);
+    CHECK(cb >= 0);
+    const uint32_t id = call(0xab49e76a, LONG_LIST, 0, (uint32_t)cb);
+    call(0xb287bd61, 0, 0, 0);
+    CHECK(signal_calls == 1);
+    CHECK(pixel(1) == 0xff && pixel(5) == 0xff00);
+    CHECK(call(0x03444eb4, id, 1, 0) == 0x80000100u);
+    call(0x05db22ce, (uint32_t)cb, 0, 0);
+    done_case();
+}
+/* sceGeListDeQueue and sceGeBreak while the walker is inside a list: each
+ * waits for the walk to be at rest first -- where the inline walk was when the
+ * call came -- so the walk is in no slot the call gives up, and what is drawn
+ * is the same both ways. */
+static void retire_async(void) {
+    setup();
+    static const uint32_t draw[] = {
+        0x10080000, 0x9c000000, 0x9d0401e0, 0xd2000003, 0x1280011c,
+        0x01820018, 0x04060002,              /* green rectangle */
+        0x0f000000, 0x0c000000,
+    };
+    for (unsigned i = 0; i < sizeof draw / sizeof draw[0]; i++) psp_write32(DRAW_LIST + 4 * i, draw[i]);
+    long_header();
+    lcmd(0x04060002);                         /* red */
+    long_nops(LONG_NOPS);
+    long_finish();
+    const uint32_t a = call(0xab49e76a, LONG_LIST, 0, (uint32_t)-1);
+    const uint32_t b = call(0xab49e76a, DRAW_LIST, 0, (uint32_t)-1);
+    CHECK(call(0x5fb86ab0, b, 0, 0) == 0);    /* behind a: not started, for the guest */
+    CHECK(call(0x03444eb4, b, 1, 0) == 0x80000100u);
+    call(0xb287bd61, 0, 0, 0);
+    CHECK(call(0x03444eb4, a, 1, 0) == 0x80000100u);
+    CHECK(pixel(1) == 0xff);
+    const uint64_t drawn = psp_ge_pixels();
+
+    loop_list();
+    const uint32_t c = call(0xab49e76a, LOOP_LIST, 0, (uint32_t)-1);
+    const uint32_t d = call(0xab49e76a, DRAW_LIST, 0, (uint32_t)-1);
+    CHECK(call(0x5fb86ab0, d, 0, 0) == 0);    /* the walk is inside c */
+    CHECK(call(0xb448ec0d, 0, 0, 0) == 0);    /* sceGeBreak(0): c */
+    CHECK(call(0x03444eb4, c, 1, 0) == 0);
+    call(0xb287bd61, 0, 0, 0);
+    const uint32_t e = call(0xab49e76a, DRAW_LIST, 0, (uint32_t)-1);
+    CHECK(call(0x03444eb4, e, 0, 0) == 0);    /* a fresh list runs after them */
+    CHECK(psp_ge_pixels() > drawn);
+    call(0xb287bd61, 0, 0, 0);
+    done_case();
+}
+static void hold_then_wait(void) {
+    setup();
+    long_header();
+    lcmd(0x04060002);                         /* red */
+    long_nops(LONG_NOPS);
+    lcmd(0x04060002);                         /* green */
+    long_finish();
+    const uint32_t id = call(0xab49e76a, LONG_LIST, 0, (uint32_t)-1);
+    psp_ge_hold();
+    call(0xb287bd61, 0, 0, 0);
+    psp_ge_unhold();
+    CHECK(pixel(1) == 0xff && pixel(5) == 0xff00);
+    CHECK(call(0x03444eb4, id, 1, 0) == 0x80000100u);
+    done_case();
+}
 static void run_cases(void) {
+    case_t0 = psp_clock_peek();
     for (unsigned streaming = 0; streaming < 2; streaming++)
         for (unsigned callbacks = 0; callbacks < 2; callbacks++) queued(streaming, callbacks);
     suspending(1);
@@ -474,6 +698,13 @@ static void run_cases(void) {
     reentrant();
     pause_from_handler();
     own_hold();
+    hold_then_wait();
+    kick_window();
+    sync_stalled();
+    tick_handlers();
+    continue_long();
+    psig_long();
+    retire_async();
     gate();
     done_case();
     setup();
@@ -535,6 +766,9 @@ int main(int argc, char **argv) {
     if (argc > 2) return 2;
     const int walker = argc == 2 && !strcmp(argv[1], "walker");
     if (walker) argc = 1;
+    /* The walker leg starts its own; the inline leg must have none, whatever
+     * the environment asks (PSPRECOMP_GE_WALKER=1 runs the other tests with one). */
+    if (walker) environment("PSPRECOMP_GE_WALKER", "0");
     if (argc == 2) {
         environment("PSPRECOMP_GE_CAPTURE", argv[1]);
         environment("PSPRECOMP_GE_CAPTURE_FRAME", "1");
@@ -553,6 +787,7 @@ int main(int argc, char **argv) {
     psp_register(REENTRANT_SIGNAL, reentrant_signal);
     psp_register(REENTRANT_FINISH, reentrant_finish);
     psp_register(PAUSE_SIGNAL, pause_signal);
+    psp_register(TICK_SIGNAL, tick_signal);
     if (argc == 2) capture_lifetime(argv[1]);
     else run_cases();
     if (walker) {
@@ -561,15 +796,20 @@ int main(int argc, char **argv) {
         CHECK(psp_ge_walker_start() == 0 && psp_ge_walker_running());
         run_cases();
         CHECK(psp_ge_walker_served() > 0);
+        CHECK(async_seen > 0);
         CHECK(records[1] == records[0]);
         for (unsigned i = 0; i < records[0] && i < records[1]; i++)
             if (memcmp(&record[0][i], &record[1][i], sizeof record[0][i])) {
                 failures++;
-                fprintf(stderr, "case %u: inline %llu commands %llu pixels frame %016llx, walker %llu %llu %016llx\n", i,
+                fprintf(stderr, "case %u: inline %llu commands %llu pixels frame %016llx clock %llu value %llx, "
+                                "walker %llu %llu %016llx %llu %llx\n", i,
                         (unsigned long long)record[0][i].commands, (unsigned long long)record[0][i].pixels,
-                        (unsigned long long)record[0][i].frame, (unsigned long long)record[1][i].commands,
-                        (unsigned long long)record[1][i].pixels, (unsigned long long)record[1][i].frame);
+                        (unsigned long long)record[0][i].frame, (unsigned long long)record[0][i].clock,
+                        (unsigned long long)record[0][i].value, (unsigned long long)record[1][i].commands,
+                        (unsigned long long)record[1][i].pixels, (unsigned long long)record[1][i].frame,
+                        (unsigned long long)record[1][i].clock, (unsigned long long)record[1][i].value);
             }
+        if (getenv("GE_SYNC_DEBUG")) psp_ge_dump_stats(stderr);
         stop_restart();
         reset_mid_walk();
         printf("GE walker: %llu requests served\n", (unsigned long long)psp_ge_walker_served());

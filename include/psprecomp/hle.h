@@ -381,18 +381,21 @@ void psp_ge_drain_all(void);
 /* Stop a walk on another thread at its next command until psp_ge_unhold. */
 void psp_ge_hold(void);
 void psp_ge_unhold(void);
-/* The walker (docs/ge_walker_cpu1.md, step 2): a host thread that does every
- * walk, the calling thread waiting for each to finish. psp_ge_walker_main is
- * its loop, for a host that makes the thread itself; it returns after
- * psp_ge_walker_stop. psp_ge_walker_start makes one (0 on success, or if one
- * runs); stop lets the walk under way finish, ends it, and walks are inline
- * again. PSPRECOMP_GE_WALKER=1 starts one at the first walk (not on the Vita).
- * Not for the GL backend, whose context belongs to one thread. */
+/* The walker (docs/ge_walker_cpu1.md, steps 2 and 3): a host thread that does
+ * every walk. The calls that release words ask it and return; a call that
+ * needs to see the walk waits for it as far as it needs (the kick and quiesce
+ * waits of ge.c). psp_ge_walker_main is its loop, for a host that makes the
+ * thread itself; it returns after psp_ge_walker_stop. psp_ge_walker_start
+ * makes one (0 on success, or if one runs); stop lets the walks asked for
+ * finish, ends it, and walks are inline again. PSPRECOMP_GE_WALKER=1 starts
+ * one at the first walk (not on the Vita). Not for the GL backend, whose
+ * context belongs to one thread. */
 void     psp_ge_walker_main(void);
 int      psp_ge_walker_start(void);
 void     psp_ge_walker_stop(void);
 int      psp_ge_walker_running(void);
 uint64_t psp_ge_walker_served(void);   /* requests walked, over every start */
+int      psp_ge_walker_busy(void);     /* a walk under way or asked for (tests) */
 /* The GE catching up with guest time, at every firmware call (hle.c); and,
  * from the scheduler's idle path, going on until the first handler it
  * reaches or until_us (0: no limit). The latter returns whether a handler
