@@ -66,6 +66,9 @@ static void put_matrix(uint32_t number_op, uint32_t data_op, const float m[12]) 
         psp_write32(LIST + 4 * g_w++, cmd(data_op, as_matrix_word(m[i])));
 }
 
+/* The drain parks a walker and leaves the hold to the caller (W5). */
+static void drain(void) { if (psp_ge_drain_all()) psp_ge_unhold(); }
+
 /* Finish the list under construction and run it: one frame. */
 static void run_list(void) {
     psp_write32(LIST + 4 * g_w++, 0x0F000000);   /* FINISH */
@@ -77,7 +80,7 @@ static void run_list(void) {
     psp_cpu.r[PSP_REG_A2] = 0;
     psp_cpu.r[PSP_REG_A3] = 0;
     psp_hle_call(0xAB49E76A);                  /* sceGeListEnQueue */
-    psp_ge_drain_all();
+    drain();
 }
 
 /* A matrix whose third basis column points somewhere distinctive, so a change

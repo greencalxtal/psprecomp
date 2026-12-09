@@ -16,6 +16,9 @@ static void env(const char *key, const char *value) {
 #endif
 }
 
+/* The drain parks a walker and leaves the hold to the caller (W5). */
+static void drain(void) { if (psp_ge_drain_all()) psp_ge_unhold(); }
+
 /* The first word identifies which complete list survived the selection. */
 static void draw(unsigned poll) {
     unsigned words = 0;
@@ -64,12 +67,12 @@ int main(int argc, char **argv) {
     if (psp_mem_init()) return 1;
     psp_hle_init();
     psp_ge_init();
-    psp_ge_drain_all();
+    drain();
     for (unsigned poll = 1; poll <= 8; poll++) {
         psp_cpu.r[PSP_REG_A0] = PAD;
         psp_cpu.r[PSP_REG_A1] = 1;
         psp_hle_call(0x3A622550);                    /* CtrlPeek */
-        psp_ge_drain_all();
+        drain();
         /* Enqueue through the HLE: replay_list intentionally bypasses the
          * capture enqueue hook. */
         draw(poll);
@@ -78,7 +81,7 @@ int main(int argc, char **argv) {
         psp_cpu.r[PSP_REG_A2] = 0;
         psp_cpu.r[PSP_REG_A3] = 0;
         psp_hle_call(0xAB49E76A);
-        psp_ge_drain_all();
+        drain();
     }
     int failed = 0;
     if (invalid) {

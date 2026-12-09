@@ -7748,16 +7748,20 @@ static void view_log_frame_mark(void) {
 
 /* Flush for paths that present or inspect pixels without going through Sync
  * -- SetFrameBuf's present hook and the unit tests. No yield: this is not a
- * wait, and it must be safe where no thread holds the token. */
-void psp_ge_drain_all(void) {
+ * wait, and it must be safe where no thread holds the token.
+ *
+ * Returns 1 when a walker runs and the drain has parked it: the caller owns
+ * that hold and releases it with psp_ge_unhold. hle_SetFrameBuf keeps it
+ * across the present and the frame dump, which read what the walker would
+ * otherwise still be writing (docs/ge_walker_cpu1.md, 3.5; steps 4 and 5). */
+int psp_ge_drain_all(void) {
     ge_enter();
-    /* The drain takes the hold (docs/ge_walker_cpu1.md, 3.5; step 4): the
+    /* The drain takes the hold (docs/ge_walker_cpu1.md, 3.5; steps 4-5): the
      * walker is parked at a command boundary across the timeline and the
      * rewind below, so a walk asked for from a handler meanwhile cannot move
      * the times being rewound, nor touch the backend before the present. The
      * walk under way still finishes (ge_quiesce). Only in walker mode: inline
-     * there is nothing to park, and the path stays exactly what it was. The
-     * hold is released here until step 5 keeps it across the present. */
+     * there is nothing to park, and the path stays exactly what it was. */
     const int walker = ge_walker_mode();
     if (walker) psp_ge_hold();
     if (!g_tl_in) {
@@ -7777,8 +7781,8 @@ void psp_ge_drain_all(void) {
     }
     cap_frame_boundary();
     view_log_frame_mark();
-    if (walker) psp_ge_unhold();
     ge_leave();
+    return walker;
 }
 
 /* Replay one captured list. Deliberately not sceGeListEnQueue: that reads its

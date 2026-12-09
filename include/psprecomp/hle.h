@@ -376,8 +376,10 @@ uint64_t psp_ge_pixels(void);
 /* The address the GE last rendered into, VRAM base applied. */
 uint32_t psp_ge_target(void);
 /* Run every queued list to FINISH/stall, in order. For present paths and
- * tests that must see finished pixels without going through Sync. */
-void psp_ge_drain_all(void);
+ * tests that must see finished pixels without going through Sync. Returns 1
+ * when it parked a walker, which the caller then releases with psp_ge_unhold
+ * once it has read the presented buffer. */
+int psp_ge_drain_all(void);
 /* Stop a walk on another thread at its next command until psp_ge_unhold. */
 void psp_ge_hold(void);
 void psp_ge_unhold(void);

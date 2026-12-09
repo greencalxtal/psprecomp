@@ -720,17 +720,20 @@ static void environment(const char *key, const char *value) {
     setenv(key, value, 1);
 #endif
 }
+/* The drain parks a walker and leaves the hold to the caller (W5). */
+static void drain(void) { if (psp_ge_drain_all()) psp_ge_unhold(); }
+
 static void capture_lifetime(const char *path) {
     setup();
     const uint32_t marker = LIST + 0x800;
     psp_write32(marker, 0x11111111);
-    psp_ge_drain_all();                     /* arm the first frame */
+    drain();                                /* arm the first frame */
     uint32_t id = call(0xab49e76a, LIST, LIST + 11 * 4, (uint32_t)-1);
     CHECK(pixel(1) == 0xff && pixel(5) == 0); /* stalled after first barrier */
     psp_write32(marker, 0x22222222);
     call(0xe0d68148, id, 0, 0);              /* capture at real completion */
     psp_write32(marker, 0x33333333);          /* caller may reuse memory now */
-    psp_ge_drain_all();                     /* write the completed capture */
+    drain();                                /* write the completed capture */
     FILE *file = fopen(path, "rb");
     CHECK(file != NULL);
     if (file) {

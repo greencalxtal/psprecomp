@@ -307,8 +307,11 @@ static void hle_SetFrameBuf(void) {
     g_fb_format = psp_arg(2);
     if (!g_fb_width) g_fb_width = 512;
     /* Present finished pixels: a flip without a preceding Sync still shows
-     * what the GE has been given, on hardware as tearing, here as drained. */
-    psp_ge_drain_all();
+     * what the GE has been given, on hardware as tearing, here as drained.
+     * With a walker it stays parked (`ge_held`) until this frame has been
+     * shown and dumped: both read the buffer it would go on writing
+     * (docs/ge_walker_cpu1.md, 3.5; step 5). */
+    const int ge_held = psp_ge_drain_all();
     /* The flip is what "show what has accumulated" means, so this is where a
      * backend's present() belongs. It was unwired until now because the
      * software path writes pixels straight into guest memory and has nothing
@@ -329,6 +332,10 @@ static void hle_SetFrameBuf(void) {
      * with sync==NEXTFRAME this is one vblank early, which for bring-up is
      * indistinguishable and does not drop anything. */
     if (g_present && g_fb_addr) g_present(g_fb_addr, g_fb_width, g_fb_format);
+    /* Present, dump and flip hook have all read the buffer: let the walk go
+     * on. The hold nests, so a SetFrameBuf from inside a handler releases
+     * only its own. */
+    if (ge_held) psp_ge_unhold();
     psp_ret(SCE_KERNEL_ERROR_OK);
 }
 
