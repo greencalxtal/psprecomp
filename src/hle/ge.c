@@ -29,6 +29,7 @@
 #include "psprecomp/sched.h"
 #include "census.h"
 #include "psprecomp/state.h"
+#include "psprecomp/os.h"
 
 #include <stdio.h>
 #include <errno.h>
@@ -822,7 +823,82 @@ static void ge_note_thread(void) {
     g_ge_nthreads++;
 }
 
+/* ---- the lock and the gate (docs/ge_walker_cpu1.md, 3.2; step 1) ------------
+ *
+ * One lock over the GE's model: the queue, the events, the registers, the
+ * times and the caches built from them. Every entry point takes it and the
+ * walk holds it while it runs a command. The walk is still inline, on the
+ * thread of the call that releases the words, so nothing waits yet in a run
+ * of the game; the gate is what lets another thread in once the walk has one
+ * of its own.
+ *
+ * It guards data, never guest code and never a wait: ge_drop() lets it go
+ * around a handler, a yield, a hand-off to another thread and a clock
+ * advance (which may sleep). A handler's own sceGe calls then take it as any
+ * other call does.
+ *
+ * At each command boundary the walk lets in whoever is at the door
+ * (g_ge_want), and stays out while another thread holds it (psp_ge_hold). */
+static psp_os_mutex g_ge_lock = PSP_OS_MUTEX_INIT;
+static psp_os_cond  g_ge_cond = PSP_OS_COND_INIT;
+static int g_ge_want;      /* threads waiting for the lock; atomic */
+static int g_ge_hold;      /* holds taken, over all threads; written under the lock */
+static int g_ge_parked;    /* the walk is waiting on g_ge_cond; under the lock */
+static _Thread_local int g_ge_depth;    /* this thread's nesting of ge_enter */
+static _Thread_local int g_ge_holding;  /* this thread's own holds */
+
+static void ge_take(void) {
+    __atomic_add_fetch(&g_ge_want, 1, __ATOMIC_ACQ_REL);
+    psp_os_lock(&g_ge_lock);
+    __atomic_sub_fetch(&g_ge_want, 1, __ATOMIC_ACQ_REL);
+}
+static void ge_give(void) {
+    if (g_ge_parked) psp_os_cond_broadcast(&g_ge_cond);
+    psp_os_unlock(&g_ge_lock);
+}
+static void ge_enter(void) { if (!g_ge_depth++) ge_take(); }
+static void ge_leave(void) { if (!--g_ge_depth) ge_give(); }
+
+/* Let the lock go whatever the nesting, and take it back. */
+static int ge_drop(void) {
+    const int depth = g_ge_depth;
+    if (depth) { g_ge_depth = 0; ge_give(); }
+    return depth;
+}
+static void ge_retake(int depth) {
+    if (depth) { ge_take(); g_ge_depth = depth; }
+}
+
+/* Whether the walk has to stand aside before its next command. A thread's own
+ * hold does not stop the walk it runs itself. */
+static int ge_gate_shut(void) {
+    return __atomic_load_n(&g_ge_want, __ATOMIC_ACQUIRE) || g_ge_hold > g_ge_holding;
+}
+static void ge_gate_wait(void) {
+    while (ge_gate_shut()) {
+        g_ge_parked++;
+        psp_os_cond_wait(&g_ge_cond, &g_ge_lock);
+        g_ge_parked--;
+    }
+}
+
+/* Stop the walk at a command boundary until psp_ge_unhold. Holds nest. */
+void psp_ge_hold(void) {
+    ge_enter();
+    g_ge_hold++;
+    g_ge_holding++;
+    ge_leave();
+}
+void psp_ge_unhold(void) {
+    ge_enter();
+    g_ge_hold--;
+    g_ge_holding--;
+    psp_os_cond_broadcast(&g_ge_cond);
+    ge_leave();
+}
+
 void psp_ge_reset(void) {
+    ge_enter();
     memset(g_queue, 0, sizeof g_queue);
     g_ge_t = g_ge_back = 0;
     memset(g_ge_fifo, 0, sizeof g_ge_fifo);
@@ -852,6 +928,7 @@ void psp_ge_reset(void) {
     g_xf_gen++; g_xs_gen++; g_tex_gen++; g_pix_gen++;
     memset(&g_light_eye_from, 0, sizeof g_light_eye_from);
     g_next_id = g_head_id = 0x00080000u;
+    ge_leave();
 }
 
 void psp_ge_init(void) { psp_ge_reset(); ge_prof_init(); }
@@ -5498,7 +5575,9 @@ static void ge_callback(int cbid, int finish, uint32_t id, uint32_t pc) {
     psp_render_current()->finish();
     const uint32_t a2 = psp_sysmem_compiled_sdk() >= 0x02000011u ? pc : 0;
     const int was = psp_sched_set_dispatch(0);
+    const int locked = ge_drop();
     psp_interrupt_call_now(fn, psp_interrupt_handler_gp(fn), id & 0xFFFFu, arg, a2);
+    ge_retake(locked);
     psp_sched_set_dispatch(was);
 }
 
@@ -5506,7 +5585,10 @@ static void ge_callback(int cbid, int finish, uint32_t id, uint32_t pc) {
  * (see "When the GE runs"). Never back. */
 static void ge_clock_to(uint64_t at) {
     const uint64_t us = at / GE_UNITS_PER_US;
-    if (us > psp_clock_peek()) psp_clock_advance_to(us);
+    if (us <= psp_clock_peek()) return;
+    const int locked = ge_drop();
+    psp_clock_advance_to(us);
+    ge_retake(locked);
 }
 
 /* ---- the events (see "Drawing now, reporting on the clock") ---- */
@@ -5568,13 +5650,17 @@ static void ge_x_done(ge_queue *q, uint64_t start) {
  * interrupt, so from any other the walk is handed to the GE's, parked
  * meanwhile. */
 static void ge_execute(void);
+static void ge_execute_entry(void) { ge_enter(); ge_execute(); ge_leave(); }
 static void ge_release(int was_busy);
 static void ge_resume_suspended(const ge_event *e) {
     if (e->kind != GE_EV_HANDLER || e->finish || !ev_live(e) || !e->q->xsuspended) return;
     e->q->xsuspended = e->q->xpaused = 0;
     ge_release(0);
-    if (g_ge_owner) psp_sched_run_on(g_ge_owner, ge_execute);
-    else ge_execute();
+    if (g_ge_owner) {
+        const int locked = ge_drop();
+        psp_sched_run_on(g_ge_owner, ge_execute_entry);
+        ge_retake(locked);
+    } else ge_execute();
 }
 
 /* Run a held handler. `force` runs it whatever the interrupt state (a wait on
@@ -5599,8 +5685,10 @@ static int ge_deliver(int force) {
 int psp_ge_callbacks_pending(void) { return g_ev_held; }
 
 void psp_ge_run_pending_callbacks(void) {
-    if (g_tl_in || g_ge_in_cb || psp_interrupt_in_handler()) return;
+    if (!g_ev_held || g_tl_in || g_ge_in_cb || psp_interrupt_in_handler()) return;
+    ge_enter();
     ge_deliver(0);
+    ge_leave();
 }
 
 /* BBOX (0x07): the next `count` vertices at VADDR, of the current vertex
@@ -6266,6 +6354,7 @@ static void run_list_body(ge_queue *q) {
 
     list_span span = { NULL, 0, 0 };
     while (budget--) {
+        if (ge_gate_shut()) ge_gate_wait();
         if (q->stall && q->list == q->stall) break;   /* caught up to the CPU */
         /* A command adds at most two events; the walk goes on once the
          * timeline has made room (ge_advance). */
@@ -6433,7 +6522,9 @@ static void enqueue(int head) {
         if (front) front->paused = front->xpaused = 0;
         q->paused = q->xpaused = 1;
         g_ge.lists++;
+        const int locked = ge_drop();
         psp_clock_advance_to(psp_clock_peek() + GE_ENQUEUE_US);
+        ge_retake(locked);
         psp_ret(q->id);
         return;
     }
@@ -6663,8 +6754,12 @@ static void ge_wait(uint32_t through) {
 /* At every firmware call (hle.c): the guest catches up with the GE, to the
  * present. */
 void psp_ge_tick(void) {
+    /* Read outside the lock: nothing else writes these while the walk is
+     * inline. A walk on its own thread has to look inside. */
     if (!g_ev_n || g_tl_in || g_ge_in_cb) return;
+    ge_enter();
     ge_advance(ge_now(), 1, 0, UINT32_MAX);
+    ge_leave();
 }
 
 /* From the scheduler when no thread can run, up to `until_us`, the next
@@ -6675,9 +6770,12 @@ void psp_ge_tick(void) {
 int psp_ge_idle_run(uint64_t until_us) {
     if (!g_ev_n || g_tl_in || g_ge_in_cb) return 0;
     const uint64_t until = until_us ? until_us * GE_UNITS_PER_US : UINT64_MAX;
+    int ran = 0;
+    ge_enter();
     if (!g_ev_held) ge_advance(until, 1, 0, UINT32_MAX);
-    if (g_ev_held && ev_at(0)->at <= until) { ge_deliver(1); return 1; }
-    return 0;
+    if (g_ev_held && ev_at(0)->at <= until) { ge_deliver(1); ran = 1; }
+    ge_leave();
+    return ran;
 }
 
 /* ---- display-list capture ---------------------------------------------------
@@ -6744,8 +6842,10 @@ static int g_cap_poll_count, g_cap_poll_index;
 size_t psp_ge_state_size(void) { return sizeof g_tl + sizeof g_ge; }
 
 void psp_ge_state_save(void *buf) {
+    ge_enter();
     memcpy(buf, &g_tl, sizeof g_tl);
     memcpy((uint8_t *)buf + sizeof g_tl, &g_ge, sizeof g_ge);
+    ge_leave();
 }
 
 /* Push the current registers at the backend.
@@ -6765,6 +6865,7 @@ void psp_ge_sync_backend(void) {
 }
 
 void psp_ge_state_load(const void *buf) {
+    ge_enter();
     memcpy(&g_tl, buf, sizeof g_tl);
     g_bone16_ok = 0;
     g_xf_gen++; g_xs_gen++; g_tex_gen++; g_pix_gen++;
@@ -6774,6 +6875,7 @@ void psp_ge_state_load(const void *buf) {
     g_ge.prims[0] = g_ge.prims[1] = g_ge.prims[2] = g_ge.prims[3] = 0;
     g_ge.prims[4] = g_ge.prims[5] = g_ge.prims[6] = g_ge.prims[7] = 0;
     g_ge.vertices = g_ge.lists = g_ge.finishes = g_ge.commands = 0;
+    ge_leave();
 }
 
 /* What a save state keeps of the GE (psprecomp/state.h): the lists, the
@@ -7211,6 +7313,7 @@ static void view_log_frame_mark(void) {
  * -- SetFrameBuf's present hook and the unit tests. No yield: this is not a
  * wait, and it must be safe where no thread holds the token. */
 void psp_ge_drain_all(void) {
+    ge_enter();
     if (!g_tl_in) {
         ge_execute();
         ge_advance(UINT64_MAX, 0, 0, UINT32_MAX);
@@ -7223,6 +7326,7 @@ void psp_ge_drain_all(void) {
     }
     cap_frame_boundary();
     view_log_frame_mark();
+    ge_leave();
 }
 
 /* Replay one captured list. Deliberately not sceGeListEnQueue: that reads its
@@ -7230,10 +7334,11 @@ void psp_ge_drain_all(void) {
  * for. This is the same machinery underneath -- a queue slot, then run it --
  * without the firmware call wrapped round it. */
 void psp_ge_replay_list(uint32_t list, uint32_t stall, uint32_t base) {
+    ge_enter();
     ge_queue *q = NULL;
     for (int i = 0; i < MAX_QUEUES; i++) if (!g_queue[i].used) { q = &g_queue[i]; break; }
     if (!q) { for (int i = 0; i < MAX_QUEUES; i++) if (g_queue[i].done) { q = &g_queue[i]; break; } }
-    if (!q) return;
+    if (!q) { ge_leave(); return; }
     memset(q, 0, sizeof *q);
     q->used = 1; q->id = 0x10000u + (uint32_t)(q - g_queue); q->cbid = -1;
     q->replay = 1;
@@ -7243,6 +7348,7 @@ void psp_ge_replay_list(uint32_t list, uint32_t stall, uint32_t base) {
     q->origin = list & ~3u;
     g_ge.lists++;
     run_list(q);
+    ge_leave();
 }
 
 /* What the GE is drawing into, for a caller that has to read the result back
@@ -7251,6 +7357,13 @@ void psp_ge_current_target(uint32_t *addr, uint32_t *stride, int *fmt) {
     if (addr)   *addr   = ge_fb_address(g_ge.fbp);
     if (stride) *stride = g_ge.fbw;
     if (fmt)    *fmt    = (int)g_ge.fbfmt;
+}
+
+/* A waiting Sync gives up the CPU once, with the lock let go. */
+static void ge_yield(void) {
+    const int locked = ge_drop();
+    psp_sched_yield();
+    ge_retake(locked);
 }
 
 static void hle_ListSync(void) {
@@ -7272,7 +7385,7 @@ static void hle_ListSync(void) {
      * thread runs here on hardware, which is the checkpoint [r] -- then
      * complete, taking as long as the GE does. A lone thread yields to
      * itself and carries on, so the game is unaffected. */
-    psp_sched_yield();
+    ge_yield();
     ge_wait(q->id);
     psp_ret(q->done ? GE_LIST_DONE : list_status(q));
 }
@@ -7296,7 +7409,7 @@ static void hle_DrawSync(void) {
     }
     if (!g_tl_in) ge_deliver(1);          /* a wait sees the handlers it owes run */
     if (!oldest_pending()) { retire_done(); psp_ret(GE_LIST_DONE); return; }
-    psp_sched_yield();
+    ge_yield();
     ge_wait(UINT32_MAX);
     retire_done();
     /* DONE even if a stalled or hung list remains. A list hung at a patch
@@ -7475,21 +7588,37 @@ static void hle_UnsetCallback(void) {
 static void hle_EdramGetAddr(void) { psp_ret(PSP_VRAM_BASE); }
 static void hle_EdramGetSize(void) { psp_ret(PSP_VRAM_SIZE); }
 
+/* The firmware calls that touch the GE's model, each inside the gate. */
+#define GE_GATED(f) static void gated_##f(void) { ge_enter(); f(); ge_leave(); }
+GE_GATED(hle_ListEnQueue)
+GE_GATED(hle_ListEnQueueHead)
+GE_GATED(hle_ListDeQueue)
+GE_GATED(hle_ListUpdateStallAddr)
+GE_GATED(hle_ListSync)
+GE_GATED(hle_DrawSync)
+GE_GATED(hle_Break)
+GE_GATED(hle_Continue)
+GE_GATED(hle_SetCallback)
+GE_GATED(hle_UnsetCallback)
+GE_GATED(hle_GetCmd)
+GE_GATED(hle_GetMtx)
+GE_GATED(hle_GetStack)
+
 void psp_ge_register(void) {
     ge_keep();
-    psp_hle_register(0xAB49E76A, "sceGe_user", "sceGeListEnQueue",         hle_ListEnQueue);
-    psp_hle_register(0x1C0D95A6, "sceGe_user", "sceGeListEnQueueHead",     hle_ListEnQueueHead);
-    psp_hle_register(0x5FB86AB0, "sceGe_user", "sceGeListDeQueue",         hle_ListDeQueue);
-    psp_hle_register(0xE0D68148, "sceGe_user", "sceGeListUpdateStallAddr", hle_ListUpdateStallAddr);
-    psp_hle_register(0x03444EB4, "sceGe_user", "sceGeListSync",            hle_ListSync);
-    psp_hle_register(0xB287BD61, "sceGe_user", "sceGeDrawSync",            hle_DrawSync);
-    psp_hle_register(0xB448EC0D, "sceGe_user", "sceGeBreak",               hle_Break);
-    psp_hle_register(0x4C06E472, "sceGe_user", "sceGeContinue",            hle_Continue);
-    psp_hle_register(0xA4FC06A4, "sceGe_user", "sceGeSetCallback",         hle_SetCallback);
-    psp_hle_register(0x05DB22CE, "sceGe_user", "sceGeUnsetCallback",       hle_UnsetCallback);
-    psp_hle_register(0xDC93CFEF, "sceGe_user", "sceGeGetCmd",              hle_GetCmd);
-    psp_hle_register(0x57C8945B, "sceGe_user", "sceGeGetMtx",              hle_GetMtx);
-    psp_hle_register(0xE66CB92E, "sceGe_user", "sceGeGetStack",            hle_GetStack);
+    psp_hle_register(0xAB49E76A, "sceGe_user", "sceGeListEnQueue",         gated_hle_ListEnQueue);
+    psp_hle_register(0x1C0D95A6, "sceGe_user", "sceGeListEnQueueHead",     gated_hle_ListEnQueueHead);
+    psp_hle_register(0x5FB86AB0, "sceGe_user", "sceGeListDeQueue",         gated_hle_ListDeQueue);
+    psp_hle_register(0xE0D68148, "sceGe_user", "sceGeListUpdateStallAddr", gated_hle_ListUpdateStallAddr);
+    psp_hle_register(0x03444EB4, "sceGe_user", "sceGeListSync",            gated_hle_ListSync);
+    psp_hle_register(0xB287BD61, "sceGe_user", "sceGeDrawSync",            gated_hle_DrawSync);
+    psp_hle_register(0xB448EC0D, "sceGe_user", "sceGeBreak",               gated_hle_Break);
+    psp_hle_register(0x4C06E472, "sceGe_user", "sceGeContinue",            gated_hle_Continue);
+    psp_hle_register(0xA4FC06A4, "sceGe_user", "sceGeSetCallback",         gated_hle_SetCallback);
+    psp_hle_register(0x05DB22CE, "sceGe_user", "sceGeUnsetCallback",       gated_hle_UnsetCallback);
+    psp_hle_register(0xDC93CFEF, "sceGe_user", "sceGeGetCmd",              gated_hle_GetCmd);
+    psp_hle_register(0x57C8945B, "sceGe_user", "sceGeGetMtx",              gated_hle_GetMtx);
+    psp_hle_register(0xE66CB92E, "sceGe_user", "sceGeGetStack",            gated_hle_GetStack);
     psp_hle_register(0xE47E40E4, "sceGe_user", "sceGeEdramGetAddr",        hle_EdramGetAddr);
     psp_hle_register(0x1F6752AD, "sceGe_user", "sceGeEdramGetSize",        hle_EdramGetSize);
 }

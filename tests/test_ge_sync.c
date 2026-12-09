@@ -6,6 +6,7 @@
 #include "psprecomp/dispatch.h"
 #include "psprecomp/interrupt.h"
 #include "psprecomp/sched.h"
+#include "psprecomp/os.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +44,26 @@ static void vertex(unsigned i, unsigned x, unsigned y, uint32_t color) {
 }
 static void barrier(void) {
     cmd(0x0e080000); cmd(0x0c000000); cmd(0x0f000000); cmd(0x0c000000);
+}
+/* The gate: another thread gets in between two commands of a walk, and a hold
+ * keeps the walk from going on. The list jumps to itself, so the walk lasts
+ * its whole budget of commands. */
+static void walk_loop(void *arg) { (void)arg; psp_ge_replay_list(LIST, 0, 0); }
+static void gate(void) {
+    psp_ge_reset();
+    psp_write32(LIST, 0x10080000);                      /* BASE */
+    psp_write32(LIST + 4, 0x08000000 | ((LIST + 4) & 0xffffff));  /* JUMP here */
+    psp_os_thread walker;
+    CHECK(psp_os_thread_start(&walker, walk_loop, NULL, 1u << 20) == 0);
+    while (!psp_ge_command_count()) psp_os_sleep_until_ns(psp_os_mono_ns() + 10000);
+    psp_ge_hold();
+    const uint64_t held = psp_ge_command_count();
+    psp_os_sleep_until_ns(psp_os_mono_ns() + 20000000);
+    CHECK(held < 1u << 22);                /* let in before the walk ended */
+    CHECK(psp_ge_command_count() == held); /* and nothing ran while held */
+    psp_ge_unhold();
+    psp_os_thread_join(&walker);
+    CHECK(psp_ge_command_count() == 1u << 22);
 }
 static void setup(void) {
     psp_ge_reset();
@@ -378,6 +399,8 @@ int main(int argc, char **argv) {
         pool_full();
         get_state();
         dequeue();
+        gate();
+        cases++;
         setup();
         psp_ge_replay_list(LIST, 0, 0);
         check_pixels();

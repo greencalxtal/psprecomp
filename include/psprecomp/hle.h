@@ -378,6 +378,9 @@ uint32_t psp_ge_target(void);
 /* Run every queued list to FINISH/stall, in order. For present paths and
  * tests that must see finished pixels without going through Sync. */
 void psp_ge_drain_all(void);
+/* Stop a walk on another thread at its next command until psp_ge_unhold. */
+void psp_ge_hold(void);
+void psp_ge_unhold(void);
 /* The GE catching up with guest time, at every firmware call (hle.c); and,
  * from the scheduler's idle path, going on until the first handler it
  * reaches or until_us (0: no limit). The latter returns whether a handler
