@@ -15,6 +15,24 @@
 #define PFXD (psp_cpu.vfpu_ctrl[PSP_VFPU_PFXD])
 static uint64_t g_traps;
 
+/* The bench's operations, counted (PSPRECOMP_COUNT_VFPU; vfpu.h). The GE's
+ * share is asked from ge.c at each count, weakly: a build without it (a unit
+ * test) still links and counts everything as the game's. */
+#ifdef PSPRECOMP_COUNT_VFPU
+uint64_t psp_vfpu_counts[2][PSP_VFC_SLOTS];
+const char *const psp_vfpu_count_names[PSP_VFC_SLOTS + 1] = {
+    [PSP_VFC_LV_Q] = "psp_lv_q", [PSP_VFC_SV_Q] = "psp_sv_q", [PSP_VFC_MTV] = "psp_mtv",
+    [PSP_VFC_VMOV] = "psp_vmov", [PSP_VFC_VADD] = "psp_vadd", [PSP_VFC_VMUL] = "psp_vmul",
+    [PSP_VFC_VSCL] = "psp_vscl", [PSP_VFC_VDOT] = "psp_vdot", [PSP_VFC_VCMP] = "psp_vcmp",
+    [PSP_VFC_VCMP_VAL] = "psp_vcmp_val", [PSP_VFC_VI2F] = "psp_vi2f", [PSP_VFC_VI2X] = "psp_vi2x",
+    [PSP_VFC_VTFM] = "psp_vtfm",
+};
+extern int psp_ge_walking(void) __attribute__((weak));
+#define VFC(op) (psp_vfpu_counts[(&psp_ge_walking && psp_ge_walking()) ? 1 : 0][op]++)
+#else
+#define VFC(op) ((void)0)
+#endif
+
 /* The identity prefixes.
  *
  * 0xE4 is the swizzle x,y,z,w -- lane i takes source lane i -- with no
@@ -491,6 +509,7 @@ uint32_t psp_mfv(uint32_t vd) {
 }
 
 void psp_mtv(uint32_t vd, uint32_t bits) {
+    VFC(PSP_VFC_MTV);
     int r[4];
     psp_vfpu_regs(vd, 1, r);
     psp_cpu.v[r[0]] = psp_bits_to_f32(bits);
@@ -511,6 +530,7 @@ void psp_sv_s(uint32_t vt, uint32_t addr) {
 }
 
 void psp_lv_q(uint32_t vt, uint32_t addr) {
+    VFC(PSP_VFC_LV_Q);
     int r[4];
     psp_vfpu_regs(vt, 4, r);
     addr &= ~15u;                       /* quad access is 16-byte aligned */
@@ -519,6 +539,7 @@ void psp_lv_q(uint32_t vt, uint32_t addr) {
 }
 
 void psp_sv_q(uint32_t vt, uint32_t addr) {
+    VFC(PSP_VFC_SV_Q);
     int r[4];
     psp_vfpu_regs(vt, 4, r);
     addr &= ~15u;
@@ -735,6 +756,7 @@ void psp_vdet(uint32_t vd, uint32_t vs, uint32_t vt, int size) {
 /* ---- comparisons that produce values ------------------------------------- */
 
 void psp_vcmp_val(uint32_t vd, uint32_t vs, uint32_t vt, int kind, int size) {
+    VFC(PSP_VFC_VCMP_VAL);
     float sv[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, tv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     const int n = read_src(vs, size, PFXS, sv);
     read_src(vt, size, PFXT, tv);
@@ -939,6 +961,7 @@ void psp_vf2i(uint32_t vd, uint32_t vs, int mode, int scale, int size) {
 }
 
 void psp_vi2f(uint32_t vd, uint32_t vs, int scale, int size) {
+    VFC(PSP_VFC_VI2F);
     uint32_t s[4];
     read_bits(vs, size, s);
     const float mult = 1.0f / (float)(1u << (scale & 0x1F));
@@ -1016,6 +1039,7 @@ void psp_vx2i(uint32_t vd, uint32_t vs, int kind, int size) {
 }
 
 void psp_vi2x(uint32_t vd, uint32_t vs, int kind, int size) {
+    VFC(PSP_VFC_VI2X);
     uint32_t s[4], d[4] = { 0, 0, 0, 0 };
     read_bits(vs, size, s);
     int oz;
@@ -1085,8 +1109,9 @@ void psp_vf2h(uint32_t vd, uint32_t vs, int size) {
 /* `a` and `b` are the lane's operands after the prefixes, `expr` the result;
  * each op wraps its own special-value rules around the arithmetic (see vin and
  * vout above). */
-#define BINOP(name, expr)                                                    \
+#define BINOP(name, cnt, expr)                                               \
     void psp_##name(uint32_t vd, uint32_t vs, uint32_t vt, int size) {       \
+        cnt;                                                                 \
         /* Read every source before writing any destination: vd may alias vs \
          * or vt, and a lane-by-lane read/write would then feed results back  \
          * into later lanes. read_src copies, so this holds for free. */     \
@@ -1101,17 +1126,18 @@ void psp_vf2h(uint32_t vd, uint32_t vs, int size) {
         eat_prefixes();                                                      \
     }
 
-BINOP(vadd, vout(vin(a) + vin(b), 0))
-BINOP(vsub, vout(vin(a) - vin(b), 0))
-BINOP(vmul, vout(vin(a) * vin(b), sign_of(a) ^ sign_of(b)))
-BINOP(vdiv, vout(vin(a) / vin(b), sign_of(a) ^ sign_of(b)))
+BINOP(vadd, VFC(PSP_VFC_VADD), vout(vin(a) + vin(b), 0))
+BINOP(vsub, (void)0, vout(vin(a) - vin(b), 0))
+BINOP(vmul, VFC(PSP_VFC_VMUL), vout(vin(a) * vin(b), sign_of(a) ^ sign_of(b)))
+BINOP(vdiv, (void)0, vout(vin(a) / vin(b), sign_of(a) ^ sign_of(b)))
 /* Ties return t, and the bits come through untouched, denormals and NaN
  * payloads included (vmax of -0 and +0 is +0, of +0 and -0 is -0). */
-BINOP(vmin, vkey(a) < vkey(b) ? a : b)
-BINOP(vmax, vkey(a) > vkey(b) ? a : b)
+BINOP(vmin, (void)0, vkey(a) < vkey(b) ? a : b)
+BINOP(vmax, (void)0, vkey(a) > vkey(b) ? a : b)
 
 /* Dot product: sums all lanes into a single destination lane. */
 void psp_vdot(uint32_t vd, uint32_t vs, uint32_t vt, int size) {
+    VFC(PSP_VFC_VDOT);
     float sv[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, tv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     read_src(vs, size, PFXS, sv);
     read_src(vt, size, PFXT, tv);
@@ -1131,6 +1157,7 @@ void psp_vdot(uint32_t vd, uint32_t vs, uint32_t vt, int size) {
 
 /* Scale: every lane of vs multiplied by the scalar in vt. */
 void psp_vscl(uint32_t vd, uint32_t vs, uint32_t vt, int size) {
+    VFC(PSP_VFC_VSCL);
     float sv[4], tv[4], out[4];
     const int n = read_src(vs, size, PFXS, sv);
     read_src(vt, 1, PFXT, tv);
@@ -1494,6 +1521,7 @@ static uint32_t vfpu_rsq(uint32_t b) {
 /* ---- unary element-wise ops (VFPU4) -------------------------------------- */
 
 void psp_vunary(int op, uint32_t vd, uint32_t vs, int size) {
+    if (op == PSP_VU_MOV) VFC(PSP_VFC_VMOV);
     float sv[4], out[4];
     const int n = read_src(vs, size, PFXS, sv);
 
@@ -1788,6 +1816,7 @@ void psp_vmscl(uint32_t vd, uint32_t vs, uint32_t vt, int size) {
  * is vtfm with the vector one size smaller than the instruction's own, so the
  * caller has to work it out from both and cannot recover it from `size`. */
 void psp_vtfm(uint32_t vd, uint32_t vs, uint32_t vt, int size, int homogeneous) {
+    VFC(PSP_VFC_VTFM);
     float m[4][4];
     int d[4], t[4];
     matrix_read(vs, size, m);
@@ -1999,6 +2028,7 @@ void psp_vfpu_dump_cmps(FILE *out) {
 /* Compare, writing one condition bit per lane plus the any/all summary bits
  * that vcmov and the bvt/bvf branches read. */
 void psp_vcmp(uint32_t cond, uint32_t vs, uint32_t vt, int size) {
+    VFC(PSP_VFC_VCMP);
     float sv[4], tv[4];
     const int n = read_src(vs, size, PFXS, sv);
     read_src(vt, size, PFXT, tv);

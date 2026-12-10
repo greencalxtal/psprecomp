@@ -112,6 +112,21 @@ float psp_vfpu_dot(const float a[4], const float b[4]);
 #ifndef psp_vfpu_inline            /* a build may fix it with -Dpsp_vfpu_inline=1 */
 extern int psp_vfpu_inline;      /* 0: they call the functions, for an A/B in one run */
 #endif
+
+/* PSPRECOMP_COUNT_VFPU (a build option): one counter per operation the console
+ * bench times (bench.c), so a count times the bench's cost is what it costs on
+ * the device. Split by who ran it: 0 the game, 1 the GE walking display lists
+ * (ge.c's psp_ge_walking). A count build runs with psp_vfpu_inline 0, so every
+ * operation reaches vfpu.c and is counted there; the bench times the inline
+ * forms, which is the cost each counted operation pays on the device.
+ * profile.c reports them, nothing else reads them. */
+enum { PSP_VFC_LV_Q, PSP_VFC_SV_Q, PSP_VFC_MTV, PSP_VFC_VMOV, PSP_VFC_VADD,
+       PSP_VFC_VMUL, PSP_VFC_VSCL, PSP_VFC_VDOT, PSP_VFC_VCMP, PSP_VFC_VCMP_VAL,
+       PSP_VFC_VI2F, PSP_VFC_VI2X, PSP_VFC_VTFM, PSP_VFC_SLOTS = 16 };
+#ifdef PSPRECOMP_COUNT_VFPU
+extern uint64_t psp_vfpu_counts[2][PSP_VFC_SLOTS];
+extern const char *const psp_vfpu_count_names[PSP_VFC_SLOTS + 1];
+#endif
 void psp_lv_q(uint32_t vt, uint32_t addr);
 void psp_sv_q(uint32_t vt, uint32_t addr);
 void psp_lv_s(uint32_t vt, uint32_t addr);
