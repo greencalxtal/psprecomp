@@ -95,6 +95,7 @@ enum { PROF_DECODE, PROF_APPEND, PROF_PIXEL_STATE, PROF_LIST, PROF_TEXTURE, PROF
 static uint64_t g_prof_m[PROF_M_N], g_prof_lists, g_prof_op[256], g_prof_opn[256];
 static uint64_t g_prof_draws[3], g_prof_cpu_why[5], g_prof_kept[8], g_prof_marks, g_prof_px_end;
 static uint64_t g_tex_skips, g_pix_skips;   /* draws whose push was kept; see push_texture_state */
+static uint64_t g_tex_pushes, g_pix_pushes; /* and those whose push was sent, with the profile on */
 static uint64_t g_texgen_src[4], g_texgen_q[3];  /* vertices by source (TEXPROJ), and by q: 1, 0, other */
 static double g_prof_mark_ns;
 static inline uint64_t ge_prof_now(void) {
@@ -1084,7 +1085,7 @@ void psp_ge_reset(void) {
     g_draw_2d_tex = g_draw_2d_flat = g_draw_3d_tex = g_draw_3d_flat = 0;
     g_col_n = 0; g_col_last_valid = 0;
     g_clear_draws = g_clear_z_draws = 0;
-    g_tex_skips = g_pix_skips = 0;
+    g_tex_skips = g_pix_skips = g_tex_pushes = g_pix_pushes = 0;
     memset(&g_tl, 0, sizeof g_tl);
     memset(g_ge_cmd, 0, sizeof g_ge_cmd);
     g_bone16_ok = 0;
@@ -1130,8 +1131,9 @@ static void dump_interpreter_profile(FILE *out) {
     fprintf(out, "    inside PRIM as well: texture push %.1f ms, transform-state fill %.1f ms, draw prelude %.1f ms; outside every command (fetch, stall test, dispatch): %.1f ms\n",
             prof_ms((double)g_prof_m[PROF_TEXTURE], cyc_per_ns), prof_ms((double)g_prof_m[PROF_XFORM_STATE], cyc_per_ns),
             prof_ms((double)g_prof_m[PROF_PRELUDE], cyc_per_ns), total - prof_ms((double)opsum, cyc_per_ns));
-    fprintf(out, "    pushes kept from the draw before (a family's generation unmoved): texture %llu, pixel state %llu\n",
-            (unsigned long long)g_tex_skips, (unsigned long long)g_pix_skips);
+    fprintf(out, "    pushes: texture %llu sent %llu kept, pixel state %llu sent %llu kept (a family's generation unmoved)\n",
+            (unsigned long long)g_tex_pushes, (unsigned long long)g_tex_skips,
+            (unsigned long long)g_pix_pushes, (unsigned long long)g_pix_skips);
     if (ge_check()) psp_ge_check_report(out);
     fprintf(out, "    PRIM by path: model %llu draws, CPU transform %llu (%.1f ms), through %llu (%.1f ms); after the draw %.1f ms; "
                  "3D kept by the CPU: screen-space %llu, kept back %llu, not triangles %llu, backend no %llu, no backend %llu; "
@@ -5012,6 +5014,7 @@ static void push_texture_state(int has_uv) {
     }
     texture_push_build(&g_tex_kept, has_uv);
     g_tex_kept_uv = has_uv; g_tex_kept_gen = g_tex_gen; g_tex_kept_be = be;
+    if (g_prof_on > 0) g_tex_pushes++;
     texture_push_send(&g_tex_kept);
 }
 
@@ -5113,7 +5116,7 @@ static void push_pixel_state(void) {
     /* The through path measures its part from here, pushed or not. */
     if (g_prof_on > 0) {
         g_prof_px_end = ge_prof_now();
-        if (sent) g_prof_m[PROF_PIXEL_STATE] += g_prof_px_end - _s0;
+        if (sent) { g_prof_m[PROF_PIXEL_STATE] += g_prof_px_end - _s0; g_pix_pushes++; }
     }
 }
 
