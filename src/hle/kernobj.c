@@ -13,6 +13,7 @@
 #include "psprecomp/mem.h"
 #include "psprecomp/sched.h"
 #include "waitq.h"
+#include "census.h"
 #include "psprecomp/state.h"
 
 #include <stdio.h>
@@ -883,6 +884,49 @@ static void mpp_poll(psp_msgpipe *p, const mpp_request *rq, int urgent) {
     if (urgent) psp_sched_preempt();
 }
 
+/* How a blocking transfer ends once its park answered `rc`: here, and on a
+ * thread a save state restored inside the wait (mpp_resume). `urgent` is
+ * whether a woken thread outranks us, which is preempted for only on the give-up
+ * path, where the call returns without its own wake. */
+static void mpp_wait_end(mpp_dir dir, uint32_t id, uint32_t me, uint32_t out, uint32_t tmo_ptr,
+                         uint64_t deadline, int rc, int urgent) {
+    psp_threadman_wait_mark(0, 0);
+    /* A pipe deleted between our release and our turn on the CPU does not
+     * undo the transfer. The other side moved the bytes on our behalf, took
+     * us out of the queue, and wrote how many -- it is the only one that
+     * knew, since an ASAP waiter can be released with less than it asked
+     * for. */
+    if (psp_wait_end_woken(rc, tmo_ptr, deadline)) return;
+    psp_msgpipe *p = find_pipe(id);
+    if (psp_wait_end_found(rc, p, tmo_ptr, deadline)) return;
+    psp_waitq *q = mpp_queue(p, dir);
+
+    /* A wait that ran out reports what it did get, which for a full-wait is
+     * nothing: `bytes=0`, where an *argument* failure leaves the caller's
+     * 0x1337 in place because it never waited. */
+    const int left = psp_waitq_find(q, me);
+    if (left >= 0 && out) psp_write32(out, q->w[left].done);
+    psp_waitq_drop(q, me);
+    psp_wait_give_up(rc, tmo_ptr, deadline,
+                     dir == MPP_SEND ? "sceKernelSendMsgPipe" : "sceKernelReceiveMsgPipe");
+    /* A wait that never parked -- its deadline had already arrived -- has not
+     * yet let that thread run. */
+    if (urgent) psp_sched_preempt();
+}
+
+/* A thread a save state restored inside a pipe wait (psp_hle_register_resume):
+ * the wait ends from what the park answered, with the arguments the guest
+ * still holds (the call's registers are restored with the thread). */
+static void mpp_resume(mpp_dir dir) {
+    uint64_t deadline = 0;
+    const int rc = psp_sched_resume_block(&deadline);
+    mpp_wait_end(dir, psp_arg(0), psp_sched_current(), psp_arg(4), psp_arg(5), deadline, rc, 0);
+}
+static void mpp_send_resume(void)         { mpp_resume(MPP_SEND); }
+static void mpp_receive_resume(void)      { mpp_resume(MPP_RECEIVE); }
+static void mpp_send_cb_resume(void)      { mpp_resume(MPP_SEND); psp_threadman_cb_end(); }
+static void mpp_receive_cb_resume(void)   { mpp_resume(MPP_RECEIVE); psp_threadman_cb_end(); }
+
 /* The blocking form: finished by the pump if it can be, parked otherwise. */
 static void mpp_wait(psp_msgpipe *p, const mpp_request *rq, uint32_t tmo_ptr,
                      uint64_t deadline, int urgent) {
@@ -919,28 +963,7 @@ static void mpp_wait(psp_msgpipe *p, const mpp_request *rq, uint32_t tmo_ptr,
     const int rc = psp_sched_block_until(me, PSP_SCHED_BLOCKED,
                                          rq->dir == MPP_SEND ? p->senddesc : p->recvdesc,
                                          deadline);
-    psp_threadman_wait_mark(0, 0);
-    /* A pipe deleted between our release and our turn on the CPU does not
-     * undo the transfer. The other side moved the bytes on our behalf, took
-     * us out of the queue, and wrote how many -- it is the only one that
-     * knew, since an ASAP waiter can be released with less than it asked
-     * for. */
-    if (psp_wait_end_woken(rc, tmo_ptr, deadline)) return;
-    p = find_pipe(id);
-    if (psp_wait_end_found(rc, p, tmo_ptr, deadline)) return;
-    q = mpp_queue(p, rq->dir);
-
-    /* A wait that ran out reports what it did get, which for a full-wait is
-     * nothing: `bytes=0`, where an *argument* failure leaves the caller's
-     * 0x1337 in place because it never waited. */
-    const int left = psp_waitq_find(q, me);
-    if (left >= 0 && rq->out) psp_write32(rq->out, q->w[left].done);
-    psp_waitq_drop(q, me);
-    psp_wait_give_up(rc, tmo_ptr, deadline,
-                     rq->dir == MPP_SEND ? "sceKernelSendMsgPipe" : "sceKernelReceiveMsgPipe");
-    /* A wait that never parked -- its deadline had already arrived -- has not
-     * yet let that thread run. */
-    if (urgent) psp_sched_preempt();
+    mpp_wait_end(rq->dir, id, me, rq->out, tmo_ptr, deadline, rc, urgent);
 }
 
 /* send and receive are the same shape with the direction reversed, so they
@@ -1049,6 +1072,11 @@ static void hle_ReceiveMsgPipeCB(void) { psp_threadman_cb_begin(); hle_ReceiveMs
 void psp_kernobj_register_mpp(void) {
     PSP_STATE_KEEP(g_pipe);
     psp_threadman_add_lister(mpp_list);
+    /* A blocked send or receive, saved in a state, goes on from mpp_resume. */
+    psp_hle_register_resume(0x876DBFAD, mpp_send_resume);        /* SendMsgPipe */
+    psp_hle_register_resume(0x7C41F2C2, mpp_send_cb_resume);     /* SendMsgPipeCB */
+    psp_hle_register_resume(0x74829B76, mpp_receive_resume);     /* ReceiveMsgPipe */
+    psp_hle_register_resume(0xFBFA697D, mpp_receive_cb_resume);  /* ReceiveMsgPipeCB */
     psp_hle_register(0x7C0DC2A0, "ThreadManForUser", "sceKernelCreateMsgPipe",     hle_CreateMsgPipe);
     psp_hle_register(0xF0B7DA1C, "ThreadManForUser", "sceKernelDeleteMsgPipe",     hle_DeleteMsgPipe);
     psp_hle_register(0x876DBFAD, "ThreadManForUser", "sceKernelSendMsgPipe",       hle_SendMsgPipe);

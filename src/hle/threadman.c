@@ -1899,6 +1899,49 @@ static void hle_CancelEventFlag(void) {
     if (urgent) psp_sched_preempt();
 }
 
+/* How an event flag wait ends once its park answered `rc`: here, and on a
+ * thread a save state restored inside the wait (flag_wait_resume). */
+static void flag_wait_end(uint32_t id, uint32_t me, uint32_t out, uint32_t tmo_ptr,
+                          uint64_t deadline, int no_wait, int rc) {
+    wait_mark(0, 0);
+    /* Released or cancelled: the waker already wrote the pattern. */
+    if (psp_wait_end_woken(rc, tmo_ptr, deadline)) return;
+
+    /* Gone while we were parked, which is what sceKernelDeleteEventFlag
+     * releasing its waiters looks like from in here -- and a different answer
+     * from asking about a flag that was already gone before the call.
+     * DeleteEventFlag already wrote the flag's last pattern into our out word
+     * (syncprobe step 70 on fw 6.60: out=0C, not 0).
+     *
+     * Woken otherwise, flag_release already wrote the pattern we woke on and
+     * applied our clear, on our behalf and in the object's order. */
+    psp_evflag *f = find_flag(id);
+    if (psp_wait_end_found(rc, f, tmo_ptr, deadline)) return;
+
+    psp_waitq_drop(&f->q, me);
+    /* A wait that ran out reports the pattern it did not get; a wait that never
+     * started reports nothing. events/wait seeds the word with 0xDEADBEEF and
+     * reads it back untouched from the zero-timeout case, then reads 00000000
+     * from the 5ms one next to it. */
+    if (out && !no_wait) psp_write32(out, f->pattern);
+
+    psp_wait_give_up(rc, tmo_ptr, deadline, "sceKernelWaitEventFlag");
+}
+
+/* A thread a save state restored inside an event flag wait. The arguments are
+ * the thread's registers, which are only put back once its turn comes
+ * (psp_sched_resume_block), so they are read after it. The timeout word is
+ * still the guest's, unchanged since the call (it is written only when the call
+ * returns), so no_wait is what the call saw. */
+static void flag_wait_resume(void) {
+    uint64_t deadline = 0;
+    const int rc = psp_sched_resume_block(&deadline);
+    const uint32_t tmo_ptr = psp_arg(4);
+    const int no_wait = tmo_ptr && psp_read32(tmo_ptr) == 0;
+    flag_wait_end(psp_arg(0), psp_sched_current(), psp_arg(3), tmo_ptr, deadline, no_wait, rc);
+}
+static void flag_wait_cb_resume(void) { flag_wait_resume(); psp_threadman_cb_end(); }
+
 /* sceKernelWaitEventFlag(evfid, bits, mode, outBits, timeout)
  *
  * The fifth argument is psp_arg(4), and that question is settled rather than
@@ -1967,29 +2010,7 @@ static void hle_WaitEventFlag(void) {
     wait_mark(PSP_WAITTYPE_EVF, id);
     const int rc = psp_sched_block_until(me, PSP_SCHED_BLOCKED, f->waitdesc,
                                          deadline);
-    wait_mark(0, 0);
-    /* Released or cancelled: the waker already wrote the pattern. */
-    if (psp_wait_end_woken(rc, tmo_ptr, deadline)) return;
-
-    /* Gone while we were parked, which is what sceKernelDeleteEventFlag
-     * releasing its waiters looks like from in here -- and a different answer
-     * from asking about a flag that was already gone before the call.
-     * DeleteEventFlag already wrote the flag's last pattern into our out word
-     * (syncprobe step 70 on fw 6.60: out=0C, not 0).
-     *
-     * Woken otherwise, flag_release already wrote the pattern we woke on and
-     * applied our clear, on our behalf and in the object's order. */
-    f = find_flag(id);
-    if (psp_wait_end_found(rc, f, tmo_ptr, deadline)) return;
-
-    psp_waitq_drop(&f->q, me);
-    /* A wait that ran out reports the pattern it did not get; a wait that never
-     * started reports nothing. events/wait seeds the word with 0xDEADBEEF and
-     * reads it back untouched from the zero-timeout case, then reads 00000000
-     * from the 5ms one next to it. */
-    if (out && !no_wait) psp_write32(out, f->pattern);
-
-    psp_wait_give_up(rc, tmo_ptr, deadline, "sceKernelWaitEventFlag");
+    flag_wait_end(id, me, out, tmo_ptr, deadline, no_wait, rc);
 }
 
 /* ---- callbacks ----------------------------------------------------------- */
@@ -2745,4 +2766,6 @@ void psp_threadman_register(void) {
     psp_hle_register_resume(0x840E8133, thread_end_cb_resume);      /* WaitThreadEndCB */
     psp_hle_register_resume(0x4E3A1105, sema_wait_resume);          /* WaitSema */
     psp_hle_register_resume(0x6D212BAC, sema_wait_cb_resume);       /* WaitSemaCB */
+    psp_hle_register_resume(0x402FCF22, flag_wait_resume);          /* WaitEventFlag */
+    psp_hle_register_resume(0x328C546A, flag_wait_cb_resume);       /* WaitEventFlagCB */
 }
