@@ -406,6 +406,15 @@ void     psp_ge_walker_stop(void);
 int      psp_ge_walker_running(void);
 uint64_t psp_ge_walker_served(void);   /* requests walked, over every start */
 int      psp_ge_walker_busy(void);     /* a walk under way or asked for (tests) */
+/* The walker A/B (docs/ge_walker_cpu1.md 4.4; step 10): off parks the walker --
+ * its thread stays, walks go inline on the guest thread again -- and on lets it
+ * serve again. Any thread may ask; the next GE entry point applies it at a
+ * command boundary, after the walk under way has finished. */
+void     psp_ge_walker_request(int on);
+/* One line for the watch thread: the mode (on, parked, none), the requests
+ * served, the kick/busy/quiesce waits since the last report, the seconds since
+ * the walk last moved and whether the walk last stopped with g_ev full. */
+void     psp_ge_walker_report(char *buf, size_t n);
 /* The GE catching up with guest time, at every firmware call (hle.c); and,
  * from the scheduler's idle path, going on until the first handler it
  * reaches or until_us (0: no limit). The latter returns whether a handler

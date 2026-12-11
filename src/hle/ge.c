@@ -828,7 +828,8 @@ static unsigned long ge_host_thread(void) {
  * field is under g_ge_lock. */
 static struct {
     int       asked;     /* PSPRECOMP_GE_WALKER: start one at the first walk */
-    int       running;   /* a walker is serving requests */
+    int       running;   /* a walker thread is alive */
+    int       parked;    /* psp_ge_walker_request(0): alive, not serving; walks go inline */
     int       stop;      /* psp_ge_walker_stop: end once nothing is pending */
     int       own;       /* started by psp_ge_walker_start: joined by stop */
     psp_os_thread thread;
@@ -846,7 +847,20 @@ static struct {
     /* Guest waits that found the walker short of what they needed, by kind:
      * kick (an event or a GE time), busy (an event, ge_busy), quiesce (rest). */
     uint64_t  waited[3];
+    /* The host clock at the walk's last move (a command boundary, a served
+     * request), for the report's "seconds since it moved" (step 10). */
+    uint64_t  moved_ns;
 } g_wk;
+/* The walker A/B request (psp_ge_walker_request; docs/ge_walker_cpu1.md 4.4,
+ * step 10): -1 none, 0 off, 1 on. Any thread stores it; the next GE entry
+ * point that can applies it under the lock (ge_walk_apply). */
+static int g_ge_walk_req = -1;
+/* PSPRECOMP_GE_WALK_AB=N: flip that request every N seconds of guest time, so
+ * one PC run has both legs (the check of step 10). Read once, from
+ * ge_walker_from_env; the phase is kept under the lock. */
+static unsigned g_ge_walk_ab;
+static uint64_t g_ge_walk_ab_next;
+static int      g_ge_walk_ab_on;
 /* This host thread is the walker. */
 static PSP_THREAD_LOCAL int g_on_walker;
 /* The walker has work under way or asked for: what it does may still change
@@ -1022,6 +1036,10 @@ static void ge_boundary(void) {
     for (;;) {
         if (g_on_walker) {
             if (!(++g_ge_pub_tick & 15)) ge_t_publish();
+            /* The report's "since it moved": a clock read every 64 commands is
+             * cheaper than one a command, and still finer than the seconds it
+             * is read in. */
+            if (!(g_ge_pub_tick & 63)) g_wk.moved_ns = ge_prof_ns();
             if (g_ge_waiters && ge_waiter_due()) {
                 ge_t_publish();
                 g_ge_handoff = 1;
@@ -1265,7 +1283,8 @@ static void dump_targets(FILE *out) {
     if (g_wk.starts || g_wk.asked)
         fprintf(out, "    GE walker: %llu request(s) served, asynchronous, on host thread %lu, %s, %llu start(s)\n",
                 (unsigned long long)g_wk.served, g_wk.host,
-                g_wk.running ? "running" : g_wk.starts ? "stopped" : "never started",
+                g_wk.running ? (g_wk.parked ? "parked for the A/B" : "running")
+                             : g_wk.starts ? "stopped" : "never started",
                 (unsigned long long)g_wk.starts);
     if (g_wk.starts)
         fprintf(out, "    GE walker waits: kick %llu, busy %llu, quiesce %llu (calls that found the walk short)\n",
@@ -6936,6 +6955,12 @@ enum { GE_WALKER_STACK = 8u << 20 };   /* the backend draws on it */
 
 static void ge_walker_main_locked(void) {
     for (;;) {
+        /* Parked by the A/B (psp_ge_walker_request(0)): alive, not serving,
+         * and walks go inline on the guest thread. A stop still ends it. */
+        if (g_wk.parked && !g_wk.stop) {
+            psp_os_cond_wait(&g_ge_cond, &g_ge_lock);
+            continue;
+        }
         if (g_wk.list) {
             g_ge_holding = g_wk.holding;
             run_list(g_wk.list);
@@ -6953,6 +6978,7 @@ static void ge_walker_main_locked(void) {
             continue;
         }
         g_wk.served++;
+        g_wk.moved_ns = ge_prof_ns();
         ge_t_publish();
         wk_publish();
         psp_os_cond_broadcast(&g_ge_cond);
@@ -6966,10 +6992,11 @@ void psp_ge_walker_main(void) {
     g_wk.running = 1;
     g_wk.host = ge_host_thread();
     g_wk.starts++;
+    g_wk.moved_ns = ge_prof_ns();
     wk_publish();
     psp_os_cond_broadcast(&g_ge_cond);
     ge_walker_main_locked();
-    g_wk.running = g_wk.stop = 0;
+    g_wk.running = g_wk.stop = g_wk.parked = 0;
     g_on_walker = 0;
     wk_publish();
     psp_os_cond_broadcast(&g_ge_cond);
@@ -6998,6 +7025,7 @@ int psp_ge_walker_start(void) {
 void psp_ge_walker_stop(void) {
     ge_enter();
     g_wk.asked = 0;
+    __atomic_store_n(&g_ge_walk_req, -1, __ATOMIC_RELEASE);
     if (g_wk.running) {
         g_wk.stop = 1;
         psp_os_cond_broadcast(&g_ge_cond);
@@ -7014,12 +7042,92 @@ int      psp_ge_walker_running(void) { ge_enter(); const int r = g_wk.running; g
 uint64_t psp_ge_walker_served(void)  { ge_enter(); const uint64_t n = g_wk.served; ge_leave(); return n; }
 int      psp_ge_walker_busy(void)    { ge_enter(); const int r = ge_wk_active(); ge_leave(); return r; }
 
+/* Ask the walk off or on again (docs/ge_walker_cpu1.md 4.4; step 10). Off is a
+ * park, not a stop: the walker's thread stays and walks go inline, so the same
+ * lists run either way and only the thread changes. Any thread may ask; the
+ * next GE entry point applies it (ge_walk_apply). */
+void psp_ge_walker_request(int on) {
+    __atomic_store_n(&g_ge_walk_req, on ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+/* Apply the pending request, at a command boundary: the walk holds the lock
+ * only between commands, and the caller (ge_post, ge_walk_list_elsewhere) has
+ * it now. Off waits for the walk under way to finish (ge_quiesce), then parks
+ * the walker; on lets it serve again.
+ *
+ * Never in the middle of a list, nor from the timeline or a handler: a walk
+ * stopped on a handler may be waiting for this very thread to run it, and a
+ * wait here would never end (psp_ge_park says the same for saves). Nor while
+ * an inline walk is under way (g_ge_walking): the request waits for the next
+ * entry point instead of unparking a second walk beside it. */
+static void ge_walk_apply(void) {
+    if (g_tl_in || g_ge_in_cb || g_ge_walking) return;
+    int req = __atomic_load_n(&g_ge_walk_req, __ATOMIC_ACQUIRE);
+    if (req < 0) return;
+    int expect = req;
+    if (!g_wk.running) {
+        /* Nothing to park or wake: drop it (unless a newer one came meanwhile). */
+        __atomic_compare_exchange_n(&g_ge_walk_req, &expect, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        return;
+    }
+    if (req == 0 && g_ev_held && g_ev_n && g_ev[g_ev_head].kind == GE_EV_HANDLER) return;
+    if (!__atomic_compare_exchange_n(&g_ge_walk_req, &expect, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;                       /* a newer request: the next entry point */
+    if (req == 0) {
+        ge_quiesce();                 /* finish what is under way, at a boundary */
+        g_wk.parked = 1;
+    } else {
+        g_wk.parked = 0;
+    }
+    g_wk.moved_ns = ge_prof_ns();
+    psp_os_cond_broadcast(&g_ge_cond);
+}
+
+/* PSPRECOMP_GE_WALK_AB=N: flip the request every N seconds of guest time
+ * (step 10's one-run A/B on the PC). Under the lock, at an entry point; the
+ * guest clock is the one both runs share, so both flip at the same place in
+ * the game. Logged so a run shows both legs. */
+static void ge_walk_ab_tick(void) {
+    if (!g_ge_walk_ab || !g_wk.running) return;
+    const uint64_t now = ge_now();
+    if (!g_ge_walk_ab_next) { g_ge_walk_ab_next = now + (uint64_t)g_ge_walk_ab * 1000000ull * GE_UNITS_PER_US; return; }
+    if (now < g_ge_walk_ab_next) return;
+    g_ge_walk_ab_next = now + (uint64_t)g_ge_walk_ab * 1000000ull * GE_UNITS_PER_US;
+    g_ge_walk_ab_on = !g_ge_walk_ab_on;
+    psp_ge_walker_request(g_ge_walk_ab_on);
+    fprintf(stderr, "GE walker A/B: %s at %llu us of guest time\n",
+            g_ge_walk_ab_on ? "on" : "off", (unsigned long long)(now / GE_UNITS_PER_US));
+}
+
+/* One line for the watch thread (step 10): the mode, the requests served, the
+ * waits since the last report, the seconds since the walk last moved, and
+ * whether the walk last stopped for want of room in g_ev. */
+void psp_ge_walker_report(char *buf, size_t n) {
+    if (!buf || !n) return;
+    static uint64_t last[3];
+    ge_enter();
+    uint64_t waits[3];
+    for (int i = 0; i < 3; i++) { waits[i] = g_wk.waited[i] - last[i]; last[i] = g_wk.waited[i]; }
+    const char *mode = !g_wk.running ? "none" : g_wk.parked ? "parked" : "on";
+    const uint64_t served = g_wk.served;
+    const double since = g_wk.moved_ns ? (double)(ge_prof_ns() - g_wk.moved_ns) / 1e9 : 0.0;
+    const int xfull = g_ge_xfull;
+    ge_leave();
+    snprintf(buf, n, "walker %s: %llu served, waits kick/busy/quiesce %llu/%llu/%llu, moved %.1f s ago, events full %d",
+             mode, (unsigned long long)served,
+             (unsigned long long)waits[0], (unsigned long long)waits[1], (unsigned long long)waits[2],
+             since, xfull);
+}
+
 /* PSPRECOMP_GE_WALKER=1: a walker is started at the first walk, for tests and
  * harnesses that do not boot through boot.c. The PC host starts one on its own
  * (host/boot.c, step 8) and PSPRECOMP_GE_WALKER=0 turns it off there; this path
  * stays for the tests. Not on the Vita: its walker is a thread the port makes
  * on CPU1 (step 9). */
 static void ge_walker_from_env(void) {
+    /* The PC's one-run A/B of the walker (step 10): read here, flipped later. */
+    const char *ab = getenv("PSPRECOMP_GE_WALK_AB");
+    if (ab && *ab && *ab != '0') g_ge_walk_ab = (unsigned)atoi(ab);
     const char *e = getenv("PSPRECOMP_GE_WALKER");
     if (!e || !*e || *e == '0') return;
 #ifdef __vita__
@@ -7051,7 +7159,9 @@ static int ge_post(uint32_t owner) {
     if (g_on_walker) return 0;
     ge_enter();
     if (!g_wk.running && g_wk.asked) ge_walker_launch();
-    if (!g_wk.running) { ge_leave(); return 0; }
+    ge_walk_ab_tick();
+    ge_walk_apply();
+    if (!g_wk.running || g_wk.parked) { ge_leave(); return 0; }
     g_wk.owner = owner;
     g_wk.holding = g_ge_holding;
     g_wk.posted++;
@@ -7067,7 +7177,8 @@ static int ge_walk_list_elsewhere(ge_queue *q) {
     if (g_on_walker) return 0;
     ge_enter();
     if (!g_wk.running && g_wk.asked) ge_walker_launch();
-    if (!g_wk.running) { ge_leave(); return 0; }
+    ge_walk_apply();
+    if (!g_wk.running || g_wk.parked) { ge_leave(); return 0; }
     ge_quiesce();
     g_wk.list = q;
     g_wk.owner = psp_sched_current();
