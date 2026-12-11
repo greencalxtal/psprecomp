@@ -684,6 +684,57 @@ static void hold_then_wait(void) {
     CHECK(call(0x03444eb4, id, 1, 0) == 0x80000100u);
     done_case();
 }
+/* The GE's register state saved and loaded with the walker parked (W7): a
+ * list stalled mid-way, the state saved from the test thread, a second list
+ * run over it (its registers and its frame change), the state put back, and
+ * the stalled list continued from where it was -- the same command words at
+ * the end as inline. */
+static uint8_t *saved_state;
+static uint64_t command_hash(void) {
+    static const uint32_t cmds[] = { 0x04, 0x0c, 0x0f, 0x10, 0x12, 0x18, 0x3a, 0x9c, 0x9d, 0xd2 };
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned i = 0; i < sizeof cmds / sizeof cmds[0]; i++)
+        h = (h ^ call(0xdc93cfef, cmds[i], 0, 0)) * 0x100000001b3ull;
+    return h;
+}
+static void save_load(void) {
+    setup();                                  /* vertices and a clear frame */
+    long_header();
+    lcmd(0x04060002);                         /* red */
+    lcmd(0x3a000000); lcmd(0x3b3f8000);       /* world[0] = 1.0 */
+    long_nops(LONG_NOPS);
+    const uint32_t stall = LONG_LIST + 4 * long_words;
+    lcmd(0x04060002);                         /* red again, behind the stall */
+    long_finish();
+    if (!saved_state) saved_state = malloc(psp_ge_state_size());
+    CHECK(saved_state != NULL);
+    const uint32_t id = call(0xab49e76a, LONG_LIST, stall, (uint32_t)-1);
+    CHECK(call(0x03444eb4, id, 0, 0) == 2);    /* at its stall: the walk is at rest */
+    const int parked = psp_ge_park();
+    CHECK(parked == psp_ge_walker_running());
+    psp_ge_state_save(saved_state);
+    /* What the state holds changes, under the park: a list of its own,
+     * replayed as a capture is -- the stalled list is ahead of the queue, so
+     * a queued one would wait behind it. */
+    static const uint32_t over[] = {
+        0x10080000,                          /* BASE */
+        0x3a000000, 0x3b400000,               /* world[0] = 2.0 */
+        0x9c000000, 0x9d0401e0, 0xd2000003, 0x1280011c, 0x01820018, 0x04060002, 0x0f000000, 0x0c000000,
+    };
+    for (unsigned i = 0; i < sizeof over / sizeof over[0]; i++) psp_write32(DRAW_LIST + 4 * i, over[i]);
+    psp_ge_replay_list(DRAW_LIST, 0, 0);
+    CHECK(call(0x57c8945b, 8, BUF, 0) == 0 && psp_read32(BUF) == 0x400000u);
+    psp_ge_state_load(saved_state);
+    CHECK(call(0x57c8945b, 8, BUF, 0) == 0 && psp_read32(BUF) == 0x3f8000u);
+    if (parked) psp_ge_unhold();
+    /* The stalled list goes on, and finishes. */
+    CHECK(call(0xe0d68148, id, 0, 0) == 0);
+    call(0xb287bd61, 0, 0, 0);
+    CHECK(call(0x03444eb4, id, 1, 0) == 0x80000100u);
+    CHECK(pixel(1) == 0xff);
+    case_value = command_hash();
+    done_case();
+}
 static void run_cases(void) {
     case_t0 = psp_clock_peek();
     for (unsigned streaming = 0; streaming < 2; streaming++)
@@ -699,6 +750,7 @@ static void run_cases(void) {
     pause_from_handler();
     own_hold();
     hold_then_wait();
+    save_load();
     kick_window();
     sync_stalled();
     tick_handlers();

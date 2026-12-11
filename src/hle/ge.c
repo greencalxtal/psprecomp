@@ -1054,6 +1054,29 @@ void psp_ge_unhold(void) {
     ge_leave();
 }
 
+/* Take the hold and wait for the walker to be at rest (docs/ge_walker_cpu1.md,
+ * 4.2-4.3; step 7): what a guest thread outside the walk takes before it reads
+ * or replaces the GE's state. Answers 1 when the hold is taken, for the caller
+ * to release; 0 when there is nothing to park (no walker) or the wait would be
+ * on this thread: a handler the timeline reached and holds runs at the end of
+ * this firmware call, after the safe point, so a walk stopped on it cannot be
+ * waited for from here. The caller then skips its work for this call.
+ *
+ * The hold is this thread's own, and a thread's own hold does not stop the
+ * walk it waits for (ge_waiters_holding): the walker goes on to its rest. */
+int psp_ge_park(void) {
+    ge_enter();
+    if (!g_wk.running || (g_ev_held && g_ev_n && g_ev[g_ev_head].kind == GE_EV_HANDLER)) {
+        ge_leave();
+        return 0;
+    }
+    g_ge_hold++;
+    g_ge_holding++;
+    ge_quiesce();
+    ge_leave();
+    return 1;
+}
+
 void psp_ge_reset(void) {
     ge_enter();
     /* A walker stays, parked between requests: it keeps nothing of the
@@ -6991,15 +7014,16 @@ int      psp_ge_walker_running(void) { ge_enter(); const int r = g_wk.running; g
 uint64_t psp_ge_walker_served(void)  { ge_enter(); const uint64_t n = g_wk.served; ge_leave(); return n; }
 int      psp_ge_walker_busy(void)    { ge_enter(); const int r = ge_wk_active(); ge_leave(); return r; }
 
-/* PSPRECOMP_GE_WALKER=1: a walker is started at the first walk, on the PC
- * host, so that a run of the game exercises it before the hosts start one
- * themselves (steps 8 and 9). Not on the Vita: its walker is a thread the
- * port makes on CPU1 (step 9). */
+/* PSPRECOMP_GE_WALKER=1: a walker is started at the first walk, for tests and
+ * harnesses that do not boot through boot.c. The PC host starts one on its own
+ * (host/boot.c, step 8) and PSPRECOMP_GE_WALKER=0 turns it off there; this path
+ * stays for the tests. Not on the Vita: its walker is a thread the port makes
+ * on CPU1 (step 9). */
 static void ge_walker_from_env(void) {
     const char *e = getenv("PSPRECOMP_GE_WALKER");
     if (!e || !*e || *e == '0') return;
 #ifdef __vita__
-    fprintf(stderr, "GE walker: PSPRECOMP_GE_WALKER is not read on the Vita; its walker comes with step 9\n");
+    fprintf(stderr, "GE walker: PSPRECOMP_GE_WALKER is not read on the Vita; PW_WALKER=1 starts it from the display\n");
 #else
     ge_enter();
     g_wk.asked = 1;
@@ -7282,11 +7306,16 @@ static int g_cap_poll_count, g_cap_poll_index;
 
 size_t psp_ge_state_size(void) { return sizeof g_tl + sizeof g_ge; }
 
+/* The state of the GE's registers, taken and put back with the walker parked
+ * and at rest (psp_ge_park): on CPU1 a walk writes them, and a capture's save
+ * comes at a frame boundary where one may be under way. */
 void psp_ge_state_save(void *buf) {
+    const int parked = psp_ge_park();
     ge_enter();
     memcpy(buf, &g_tl, sizeof g_tl);
     memcpy((uint8_t *)buf + sizeof g_tl, &g_ge, sizeof g_ge);
     ge_leave();
+    if (parked) psp_ge_unhold();
 }
 
 /* Push the current registers at the backend.
@@ -7305,7 +7334,25 @@ void psp_ge_sync_backend(void) {
     psp_render_set_depth_buffer(g_ge.zbp, g_ge.zbw);
 }
 
+/* What the walker was working on belonged to the state being replaced:
+ * nothing is under way or asked for any more, no slot is held, and a pass
+ * that was waiting for the lock is not handed one. The lists' own flags
+ * (paused, suspended, stalled) come from the loaded queue, which is kept.
+ * Called with the lock and the hold, on a load. */
+static void ge_walker_forget(void) {
+    g_wk.list = NULL;
+    g_wk.done = g_wk.posted;
+    g_wk.owner = 0;
+    g_wk.holding = 0;
+    g_ge_handoff = 0;
+    g_ge_walking = 0;
+    g_ge_cur = NULL;
+    wk_publish();
+    psp_os_cond_broadcast(&g_ge_cond);
+}
+
 void psp_ge_state_load(const void *buf) {
+    const int parked = psp_ge_park();
     ge_enter();
     memcpy(&g_tl, buf, sizeof g_tl);
     g_bone16_ok = 0;
@@ -7316,28 +7363,48 @@ void psp_ge_state_load(const void *buf) {
     g_ge.prims[0] = g_ge.prims[1] = g_ge.prims[2] = g_ge.prims[3] = 0;
     g_ge.prims[4] = g_ge.prims[5] = g_ge.prims[6] = g_ge.prims[7] = 0;
     g_ge.vertices = g_ge.lists = g_ge.finishes = g_ge.commands = 0;
+    ge_walker_forget();
     ge_leave();
+    if (parked) psp_ge_unhold();
 }
 
 /* What a save state keeps of the GE (psprecomp/state.h): the lists, the
- * timeline and its events, the callbacks and every register. A state is
- * saved between firmware calls, so no walk is in progress. */
+ * timeline and its events, the callbacks and every register. The safe point
+ * is between firmware calls, but on CPU1 the walk is a thread of its own and
+ * may be under way: the caller parks it (psp_ge_park) before the state is
+ * taken or put back. */
 static int ge_load(psp_state_reader *r, char *why, size_t size) {
     (void)r;
+    const int parked = psp_ge_park();
+    int rc = 0;
     /* The events' lists are kept too, each moved to where this build has it. */
     for (unsigned i = 0; i < GE_EVENTS; i++) {
         if (!g_ev[i].q) continue;
         ge_queue *q = (ge_queue *)psp_state_moved(g_ev[i].q);
-        if (!q) { snprintf(why, size, "a GE event's list is in no kept variable"); return -1; }
+        if (!q) { snprintf(why, size, "a GE event's list is in no kept variable"); rc = -1; break; }
         g_ev[i].q = q;
     }
-    /* Caches of the registers, rebuilt from them as needed. */
-    g_bone16_ok = 0;
-    g_xf_gen++; g_xs_gen++; g_tex_gen++; g_pix_gen++;
-    memset(&g_light_eye_from, 0, sizeof g_light_eye_from);
-    g_backend_stale = 1;
-    ge_t_publish();            /* g_ge_t may have gone back */
-    return 0;
+    if (!rc) {
+        /* Caches of the registers, rebuilt from them as needed. */
+        g_bone16_ok = 0;
+        g_xf_gen++; g_xs_gen++; g_tex_gen++; g_pix_gen++;
+        memset(&g_light_eye_from, 0, sizeof g_light_eye_from);
+        g_backend_stale = 1;
+        ge_t_publish();        /* g_ge_t may have gone back */
+        ge_walker_forget();
+    }
+    if (parked) psp_ge_unhold();
+    if (!rc) {
+        /* The holds were the old world's: this load does not return to the
+         * thread that took them (psp_sched_state_jump), so nothing is left
+         * to release them. This thread's own count goes with the unwound
+         * stack. Under the lock, since the walker wakes on it. */
+        ge_enter();
+        g_ge_hold = 0;
+        g_ge_holding = 0;
+        ge_leave();
+    }
+    return rc;
 }
 
 static void ge_keep(void) {

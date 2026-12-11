@@ -383,6 +383,14 @@ int psp_ge_drain_all(void);
 /* Stop a walk on another thread at its next command until psp_ge_unhold. */
 void psp_ge_hold(void);
 void psp_ge_unhold(void);
+/* Take the hold and wait for the walker to be at rest, for a guest thread
+ * outside the walk that is about to read or replace the GE's state (a safe
+ * point, a save or load, a redraw of the last frame). Answers 1 when the hold
+ * was taken -- release it with psp_ge_unhold -- and 0 when there is nothing to
+ * park (no walker) or the wait would be on this very thread (a handler held
+ * for the firmware call it is in): the caller then skips its work instead of
+ * deadlocking. */
+int psp_ge_park(void);
 /* The walker (docs/ge_walker_cpu1.md, steps 2 and 3): a host thread that does
  * every walk. The calls that release words ask it and return; a call that
  * needs to see the walk waits for it as far as it needs (the kick and quiesce

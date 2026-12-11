@@ -91,8 +91,10 @@ void psp_safepoint_init(void) {
 
 /* Hold the guest: for `ms` of wall time, or (0) until the request is
  * withdrawn. This thread keeps the scheduler token, so nothing of the guest
- * runs; the redraw keeps the window alive at about display rate. A host
- * that is stopping the run ends the hold at once. */
+ * runs; the redraw keeps the window alive at about display rate. The safe
+ * point has parked the walker before calling this (psp_ge_park), so the
+ * redraw is the only user of the backend while it runs. A host that is
+ * stopping the run ends the hold at once. */
 #define REDRAW_NS 16666667u     /* a frame at 60 Hz */
 
 static void hold(uint32_t ms, const char *why) {
@@ -125,11 +127,24 @@ void psp_safepoint_leave(void) { g_at = 0; }
 
 void psp_safepoint(uint32_t nid) {
     if (!boundary(nid)) return;
-    /* On the thread that owns the GL context -- the last to run a display
-     * list -- or on any before the GE has run. */
-    const uint32_t owner = psp_ge_owner();
-    if (owner && owner != psp_sched_current()) return;
+    const int walker = psp_ge_walker_running();
+    if (!walker) {
+        /* Inline, the walk runs on the thread that last ran a list: the one
+         * whose GL context a save belongs on -- or on any thread before the
+         * GE has run. With a walker the walk is a host thread of its own,
+         * and the GE's state is read with it parked, from whichever guest
+         * thread is at the safe point (below). */
+        const uint32_t owner = psp_ge_owner();
+        if (owner && owner != psp_sched_current()) return;
+    }
     g_at = nid;
+    /* With a walker, park it first: a save, a load and the redraw read or
+     * replace what it writes (docs/ge_walker_cpu1.md, 4.2-4.3). A park that
+     * cannot finish -- because the walk stopped on a handler held for this
+     * very call -- skips the safe point this time rather than waiting on
+     * this thread. */
+    const int parked = walker ? psp_ge_park() : 0;
+    if (walker && !parked) { g_at = 0; psp_safepoint_rearm(); return; }
     if (psp_census_next) psp_census_check();
     if (psp_state_scripted_pending()) psp_state_scripted();
     const uint32_t polls = psp_ctrl_polls();
@@ -140,6 +155,7 @@ void psp_safepoint(uint32_t nid) {
         g_script_at++;
     }
     if (g_request) hold(0, "held");
+    if (parked) psp_ge_unhold();
     g_at = 0;
     psp_safepoint_rearm();
 }
