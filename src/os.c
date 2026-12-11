@@ -231,11 +231,21 @@ void psp_os_cond_use_monotonic(psp_os_cond *c) {
 
 struct posix_thread_arg { void (*fn)(void *); void *arg; };
 
+#if defined(__vita__)
+/* The port's CPU pinning (src/vita/cpu_pin.c): a guest thread off CPU1, the GE walker's core.
+ * PW_PIN_GUEST=0 turns it off. Not for the walker: on the Vita it is a thread the port makes on
+ * CPU1 itself (src/vita/ge_walk.c), not one started here. */
+void pw_cpu_pin_self(void);
+#endif
+
 static void *posix_thread_main(void *p) {
     struct posix_thread_arg *a = (struct posix_thread_arg *)p;
     void (*fn)(void *) = a->fn;
     void *arg = a->arg;
     free(a);
+#if defined(__vita__)
+    pw_cpu_pin_self();   /* before the first guest instruction this thread runs */
+#endif
     fn(arg);
     return NULL;
 }
