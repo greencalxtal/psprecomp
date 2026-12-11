@@ -927,8 +927,12 @@ static psp_os_cond  g_ge_cond = PSP_OS_COND_INIT;
 static int g_ge_want;      /* threads waiting for the lock; atomic */
 static int g_ge_hold;      /* holds taken, over all threads; written under the lock */
 static int g_ge_parked;    /* the walk is waiting on g_ge_cond; under the lock */
+static int g_ge_walk_holding; /* the walking thread's own holds; under the lock */
+static _Atomic int g_ge_busy; /* the boundary's fast check; see ge_busy_refresh */
 static _Thread_local int g_ge_depth;    /* this thread's nesting of ge_enter */
 static _Thread_local int g_ge_holding;  /* this thread's own holds */
+
+static void ge_busy_refresh(void);
 
 static void ge_take(void) {
     __atomic_add_fetch(&g_ge_want, 1, __ATOMIC_ACQ_REL);
@@ -936,6 +940,7 @@ static void ge_take(void) {
     __atomic_sub_fetch(&g_ge_want, 1, __ATOMIC_ACQ_REL);
 }
 static void ge_give(void) {
+    ge_busy_refresh();
     if (g_ge_parked) psp_os_cond_broadcast(&g_ge_cond);
     psp_os_unlock(&g_ge_lock);
 }
@@ -1019,6 +1024,7 @@ static void ge_wait_walker(uint64_t limit, int event) {
         g_wk.waited[!event ? 2 : limit == UINT64_MAX ? 1 : 0]++;
     ge_waiter w = { limit, event, g_ge_holding, g_ge_waiters };
     g_ge_waiters = &w;
+    ge_busy_refresh();
     while (ge_wk_active() && !(event && g_ev_n) && g_ge_t < limit) {
         /* The walker may be parked at the gate for this very thread, which
          * took the lock past it: a wait lets the lock go without ge_give. */
@@ -1029,6 +1035,7 @@ static void ge_wait_walker(uint64_t limit, int event) {
     ge_waiter **p = &g_ge_waiters;
     while (*p != &w) p = &(*p)->next;
     *p = w.next;
+    ge_busy_refresh();
     g_ge_handoff = 0;
 }
 
@@ -1042,10 +1049,34 @@ static void ge_quiesce(void) { ge_wait_walker(UINT64_MAX, 0); }
 static uint64_t g_ge_t_pub;
 static void ge_t_publish(void) { __atomic_store_n(&g_ge_t_pub, g_ge_t, __ATOMIC_RELEASE); }
 
+/* PSPRECOMP_GE_FASTLOOP: the command loop's fast form, on by default. The
+ * Vita's PW_LOOP_AB flips it through psp_ge_fastloop_request, applied at the
+ * next list boundary; =0 at start is the old loop, for the A/B. */
+int psp_ge_fastloop = 1;
+static int g_ge_fastloop_req = -1;      /* atomic: -1 none, 0 off, 1 on */
+
+/* The boundary's fast check (PSPRECOMP_GE_FASTLOOP): nonzero when the full
+ * boundary may have work -- a hold the walk does not own (psp_ge_hold) or a
+ * waiter whose wait can end as the walk goes on (an event waiter, or one with
+ * a time limit; a quiesce waiter's wait ends only with the walk itself). The
+ * want is not here: ge_take raises it before it takes the lock, so
+ * ge_boundary reads it directly. Kept current under the lock at every lock
+ * release (ge_give), when a waiter joins or leaves, and at a walk's start and
+ * end, which change what the walk itself holds. */
+static int ge_waiter_urgent(void) {
+    for (const ge_waiter *w = g_ge_waiters; w; w = w->next)
+        if (w->event || w->limit != UINT64_MAX) return 1;
+    return 0;
+}
+static void ge_busy_refresh(void) {
+    const int b = g_ge_hold > g_ge_walk_holding + ge_waiters_holding() || ge_waiter_urgent();
+    __atomic_store_n(&g_ge_busy, b, __ATOMIC_RELAXED);
+}
+
 /* The walk's command boundary: a waiter whose wait is over gets the lock, a
  * thread at the gate gets in, a hold stops it. */
 static unsigned g_ge_pub_tick;
-static void ge_boundary(void) {
+static void ge_boundary_old(void) {
     for (;;) {
         if (g_on_walker) {
             if (!(++g_ge_pub_tick & 15)) ge_t_publish();
@@ -1068,6 +1099,56 @@ static void ge_boundary(void) {
         if (!ge_gate_shut()) return;
         ge_gate_wait();
     }
+}
+
+/* The full boundary, for when the fast check says there may be work. */
+static void ge_boundary_slow(void) {
+    for (;;) {
+        if (g_on_walker && g_ge_waiters && ge_waiter_due()) {
+            ge_t_publish();
+            g_ge_handoff = 1;
+            psp_os_cond_broadcast(&g_ge_cond);
+            while (g_ge_handoff) {
+                g_ge_parked++;
+                psp_os_cond_wait(&g_ge_cond, &g_ge_lock);
+                g_ge_parked--;
+            }
+            continue;
+        }
+        if (!ge_gate_shut()) { ge_busy_refresh(); return; }
+        ge_gate_wait();
+    }
+}
+
+/* PSPRECOMP_GE_FASTLOOP (default on; =0 is the loop before it, for the A/B):
+ * the common case -- nothing at the door, nothing held but the walk's own,
+ * no waiter -- is two loads and a branch. */
+static void ge_boundary(void) {
+    if (!psp_ge_fastloop) { ge_boundary_old(); return; }
+    if (g_on_walker) {
+        if (!(++g_ge_pub_tick & 15)) ge_t_publish();
+        if (!(g_ge_pub_tick & 63)) g_wk.moved_ns = ge_prof_ns();
+    }
+    if (!__atomic_load_n(&g_ge_want, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&g_ge_busy, __ATOMIC_RELAXED)) return;
+    ge_boundary_slow();
+}
+
+/* The A/B's request: any thread asks, the walk applies it at a list boundary,
+ * so both legs run whole lists. */
+void psp_ge_fastloop_request(int on) {
+    __atomic_store_n(&g_ge_fastloop_req, on ? 1 : 0, __ATOMIC_RELEASE);
+}
+static void ge_fastloop_apply(void) {
+    int req = __atomic_load_n(&g_ge_fastloop_req, __ATOMIC_ACQUIRE);
+    if (req < 0) return;
+    if (!__atomic_compare_exchange_n(&g_ge_fastloop_req, &req, -1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    psp_ge_fastloop = req;
+}
+static void ge_fastloop_from_env(void) {
+    const char *e = getenv("PSPRECOMP_GE_FASTLOOP");
+    if (e && *e) psp_ge_fastloop = *e != '0';
 }
 
 /* Stop the walk at a command boundary until psp_ge_unhold. Holds nest. */
@@ -1150,7 +1231,7 @@ void psp_ge_reset(void) {
 }
 
 static void ge_walker_from_env(void);
-void psp_ge_init(void) { psp_ge_reset(); ge_prof_init(); ge_walker_from_env(); }
+void psp_ge_init(void) { psp_ge_reset(); ge_prof_init(); ge_walker_from_env(); ge_fastloop_from_env(); }
 
 /* The TSC's rate over the run so far, for the profile's milliseconds. */
 static double prof_cyc_per_ns(void) {
@@ -6191,8 +6272,11 @@ static void mem_count_add(uint64_t sign) {
 static ge_queue *g_ge_cur;
 static void run_list(ge_queue *q) {
     if (g_ge_walking || q->xpaused || q->hung) return;
+    ge_fastloop_apply();
     g_ge_walking = 1;
     g_ge_cur = q;
+    g_ge_walk_holding = g_ge_holding;
+    ge_busy_refresh();
     const uint64_t _r0 = ge_prof_now();
     const uint64_t list_t0 = ge_prof_ns();
     mem_count_add(~0ull);
@@ -6203,6 +6287,8 @@ static void run_list(ge_queue *q) {
     if (g_prof_on > 0) { g_prof_m[PROF_LIST] += ge_prof_now() - _r0; g_prof_lists++; }
     g_ge_cur = NULL;
     g_ge_walking = 0;
+    g_ge_walk_holding = 0;
+    ge_busy_refresh();
     if (g_on_walker) ge_t_publish();
 }
 
@@ -6595,18 +6681,33 @@ static void set_register(uint32_t cmd, uint32_t arg) {
 /* The list's next word. Words are fetched through one host pointer over a
  * span of the list, looked up again only when a command redirects the list
  * or the span runs out: a translated load per word was a sixth of the walk.
- * The span lookup is the same translation, so an unmapped list still counts
- * a bad access, and a list in VRAM still reaches the access observer. */
-typedef struct { const uint8_t *p; uint32_t addr, end; } list_span;
-static uint32_t fetch_word(list_span *s, uint32_t list) {
-    uint32_t word;
-    if (list != s->addr || list + 4 > s->end || !s->p) {
-        uint32_t span = 4096;
+ * With PSPRECOMP_GE_FASTLOOP the span is the whole remaining mapped region
+ * (psp_mem_mapped_span: RAM, VRAM, the module image or the scratchpad), so a
+ * lookup is rare and never fails inside a region; psp_mem_ptr is the same
+ * translation a word load does, so an unmapped list still counts a bad
+ * access, and a list in VRAM still reaches the access observer. A redirect
+ * (jump, call, ret, BASE, OFFSET_ADDR) empties the span (span_redirect); a
+ * stall address ends the run, and the next one opens a fresh span. */
+typedef struct { const uint8_t *p, *end; } list_span;
+static void span_open(list_span *s, uint32_t list) {
+    uint32_t span;
+    if (psp_ge_fastloop) {
+        span = psp_mem_mapped_span(list);
+        s->p = span ? (const uint8_t *)psp_mem_ptr(list, 4) : NULL;
+    } else {
+        /* The old lookup, for the A/B's other leg: a fixed 4 KB span, then one
+         * word if it crosses the end of a region. */
+        span = 4096;
         s->p = (const uint8_t *)psp_mem_ptr(list, span);
         if (!s->p) { span = 4; s->p = (const uint8_t *)psp_mem_ptr(list, span); }
-        s->addr = list; s->end = s->p ? list + span : 0;
     }
-    if (s->p) { memcpy(&word, s->p, 4); s->p += 4; s->addr += 4; }
+    s->end = s->p ? s->p + span : NULL;
+}
+static inline void span_redirect(list_span *s) { s->p = s->end = NULL; }
+static inline uint32_t fetch_word(list_span *s, uint32_t list) {
+    uint32_t word;
+    if (s->p >= s->end) span_open(s, list);
+    if (s->p) { memcpy(&word, s->p, 4); s->p += 4; }
     else word = psp_read32(list);
     return word;
 }
@@ -6772,7 +6873,7 @@ static void run_list_body(ge_queue *q) {
      * once. Counting runs made the total depend on how many stall updates
      * the CPU interleaved. */
 
-    list_span span = { NULL, 0, 0 };
+    list_span span = { NULL, NULL };
     while (budget--) {
         ge_boundary();
         if (q->stall && q->list == q->stall) break;   /* caught up to the CPU */
@@ -6809,14 +6910,15 @@ static void run_list_body(ge_queue *q) {
             break;
 
         case GE_JUMP:
-            q->list = list_target(q, arg);
+            q->list = list_target(q, arg); span_redirect(&span);
             break;
         case GE_CALL:
             if (q->sp < GE_STACK) q->stack[q->sp++] = q->list;
-            q->list = list_target(q, arg);
+            q->list = list_target(q, arg); span_redirect(&span);
             break;
         case GE_RET:
             if (q->sp > 0) q->list = q->stack[--q->sp];
+            span_redirect(&span);
             break;
         case GE_BBOX:
             g_ge.bbox_hidden = bbox_hidden(arg & 0xFFFF);
@@ -6828,15 +6930,16 @@ static void run_list_body(ge_queue *q) {
              * placeholder libgu's sceGuBeginObject writes is never taken:
              * sceGuEndObject has patched it by then. */
             if (g_ge.bbox_hidden) q->list = list_target(q, arg);
+            span_redirect(&span);
             break;
 
         case GE_FINISH: if (run_finish(q, arg, t0)) return; break;
         case GE_END:    if (run_end(q, t0))         return; break;
         case GE_SIGNAL: if (run_signal(q, arg, t0)) return; break;
 
-        case GE_BASE:        q->base = (arg & 0xFF0000) << 8; break;
+        case GE_BASE:        q->base = (arg & 0xFF0000) << 8; span_redirect(&span); break;
         case GE_ORIGIN_ADDR: q->origin = q->list - 4; break;
-        case GE_OFFSET_ADDR: q->base = arg << 8; break;
+        case GE_OFFSET_ADDR: q->base = arg << 8; span_redirect(&span); break;
         case GE_VADDR: g_ge.vaddr = (q->base | (arg & 0xFFFFFF)); break;
         case GE_IADDR: g_ge.iaddr = (q->base | (arg & 0xFFFFFF)); break;
 
