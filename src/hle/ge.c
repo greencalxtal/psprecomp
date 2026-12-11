@@ -562,6 +562,19 @@ static void cap_snapshot_memory(void);
  * hold it: what sceGeGetCmd reads. */
 static uint32_t g_ge_cmd[256];
 
+/* The walker cross-check's leg (docs/ge_walker_cpu1.md 6.2; step 11; the
+ * header at ge_check has the whole of it): 0 not checking, 1 the inline leg,
+ * 2 the walker's. do_block_transfer, early in this file, is the one place the
+ * walk writes guest memory outside the registers, so it keeps what it is
+ * about to overwrite for the second leg; the rest is at the end, by
+ * psp_ge_replay_list. */
+static int g_wcheck_leg;
+typedef struct { uint32_t addr, len; uint8_t *data; } wcheck_kept;
+enum { WCHECK_KEPT_MAX = 16 };
+static wcheck_kept g_wcheck_kept[WCHECK_KEPT_MAX];
+static unsigned g_wcheck_kept_n;
+static int g_wcheck_kept_lost;     /* a range could not be kept: said once */
+
 /* List ids order the queue: the walk and the guest take lists in id order.
  * sceGeListEnQueue's count up from 0x80000 and sceGeListEnQueueHead's down
  * from below it, so a list put at the head has the lowest id of all. */
@@ -1465,6 +1478,20 @@ static uint32_t xfer_stride(uint32_t widthreg) {
     return widthreg & 0x7F8u;
 }
 
+/* Keep a block transfer's destination before the walk writes it, so the
+ * second leg of the cross-check starts from the memory the first one did
+ * (docs/ge_walker_cpu1.md 6.2; step 11). A range wholly inside VRAM needs
+ * nothing: that image is restored whole between the legs. */
+static void wcheck_keep(uint32_t addr, uint32_t len) {
+    if (g_wcheck_leg != 1 || !len) return;
+    if (addr >= PSP_VRAM_BASE && (uint64_t)addr + len <= (uint64_t)PSP_VRAM_BASE + PSP_VRAM_SIZE) return;
+    void *p = psp_mem_ptr(addr, len);
+    uint8_t *data = p ? malloc(len) : NULL;
+    if (!data || g_wcheck_kept_n == WCHECK_KEPT_MAX) { g_wcheck_kept_lost = 1; free(data); return; }
+    memcpy(data, p, len);
+    g_wcheck_kept[g_wcheck_kept_n++] = (wcheck_kept){ addr, len, data };
+}
+
 static void do_block_transfer(void) {
     const uint32_t src  = xfer_addr(g_ge.xfer_src, g_ge.xfer_srcw);
     const uint32_t dst  = xfer_addr(g_ge.xfer_dst, g_ge.xfer_dstw);
@@ -1486,6 +1513,13 @@ static void do_block_transfer(void) {
         g_ge.xfer_rejected++;
         return;
     }
+
+    /* The cross-check's legs must start from the same memory: VRAM is saved
+     * whole, and a transfer is the one way the walk writes anywhere else, so
+     * its destination is kept here before it is written
+     * (docs/ge_walker_cpu1.md 6.2; step 11). */
+    if (g_wcheck_leg) wcheck_keep(dst + ((uint32_t)dy * ds + dx) * bpp,
+                                 (h - 1) * ds * bpp + w * bpp);
 
     /* Row at a time, because source and destination strides differ in general
      * and a single memcpy would only be right when they happen to match. */
@@ -2301,10 +2335,106 @@ static int ge_check(void) {
     if (on < 0) { const char *e = getenv("PSPRECOMP_GE_CHECK"); on = e && *e && *e != '0'; }
     return on;
 }
+/* ---- the walker cross-check (docs/ge_walker_cpu1.md 6.2; step 11) ----------
+ *
+ * With PSPRECOMP_GE_CHECK=1 and a walker running, a capture's list
+ * (psp_ge_replay_list) runs twice from the same GE state -- once inline with
+ * the walker parked, once on the walker -- and what each produced is hashed
+ * and compared: the model (g_tl, g_ge, g_ge_cmd, the GE's times and the
+ * list's queue entry), the events it pushed, and the draws it gave the
+ * backend. The walker leg's result is the one kept, so a checked replay is
+ * the replay it was when nothing differs.
+ *
+ * Not compared, and why each is safe to leave out:
+ *  - the thread census (g_ge_threads, and the host id in it): it names which
+ *    host thread ran the list, which is the one thing the check makes differ;
+ *  - the timing counters (psp_ge_list_ns, the profile's): host speed, not the
+ *    walk's own state;
+ *  - the pixel image: the software backend has no cheap draw-stream hash, so
+ *    the draws are hashed instead, and VRAM is put back between the legs so
+ *    both draw into the same image -- their pixel counts, which g_ge_back
+ *    carries, are compared through the state hash.
+ * The model's counters stay in: both legs run the same words from the same
+ * state, so a counter that moves differently is a difference.
+ */
+static uint64_t g_wcheck_lists, g_wcheck_bad;
+
 void psp_ge_check_report(FILE *out) {
-    if (ge_check()) fprintf(out, "GE check: %llu compared, %llu different\n",
-                            (unsigned long long)g_check_n, (unsigned long long)g_check_bad);
+    if (ge_check()) fprintf(out, "GE check: %llu compared, %llu different (walker: %llu lists, %llu different)\n",
+                            (unsigned long long)g_check_n, (unsigned long long)g_check_bad,
+                            (unsigned long long)g_wcheck_lists, (unsigned long long)g_wcheck_bad);
 }
+uint64_t psp_ge_check_walker(uint64_t *different) {
+    ge_enter();
+    if (different) *different = g_wcheck_bad;
+    const uint64_t n = g_wcheck_lists;
+    ge_leave();
+    return n;
+}
+
+/* The draw stream's hash: every draw the backend is given during a checked
+ * leg, FNV-1a over the fields that reach the rasterizer. Field by field, not
+ * byte by byte over the structs: their padding and the fields a path leaves
+ * unset would make the hash depend on the stack rather than on the walk. */
+static uint64_t g_wcheck_draw;
+static void wcheck_hash(uint64_t *h, const void *p, size_t n) {
+    const uint8_t *b = p;
+    while (n--) *h = (*h ^ *b++) * 0x100000001b3ull;
+}
+static void wcheck_draw_begin(void) { g_wcheck_draw = 0xcbf29ce484222325ull; }
+static void wcheck_vertex(uint64_t *h, const psp_vertex *v) {
+    wcheck_hash(h, &v->x, sizeof v->x); wcheck_hash(h, &v->y, sizeof v->y);
+    wcheck_hash(h, &v->z, sizeof v->z); wcheck_hash(h, &v->rgba, sizeof v->rgba);
+    wcheck_hash(h, &v->u, sizeof v->u); wcheck_hash(h, &v->v, sizeof v->v);
+    wcheck_hash(h, &v->inv_w, sizeof v->inv_w); wcheck_hash(h, &v->tex_q, sizeof v->tex_q);
+    wcheck_hash(h, &v->fog, sizeof v->fog); wcheck_hash(h, &v->screen_space, sizeof v->screen_space);
+    wcheck_hash(h, &v->spec, sizeof v->spec); wcheck_hash(h, &v->spec_set, sizeof v->spec_set);
+    if (v->precise) { wcheck_hash(h, &v->precise_x, sizeof v->precise_x); wcheck_hash(h, &v->precise_y, sizeof v->precise_y); }
+}
+/* One be->draw, at each of its call sites. The guard is at the call site, so
+ * a run without the check pays a branch and no call. */
+static void wcheck_draw_now(int prim, const psp_vertex *v, int n) {
+    wcheck_hash(&g_wcheck_draw, &prim, sizeof prim);
+    wcheck_hash(&g_wcheck_draw, &n, sizeof n);
+    for (int i = 0; i < n; i++) wcheck_vertex(&g_wcheck_draw, &v[i]);
+}
+#define wcheck_draw(prim, v, n) do { if (g_wcheck_leg) wcheck_draw_now((prim), (v), (n)); } while (0)
+/* One be->draw_model: the vertices as the backend gets them, and only the
+ * weights the format carries (the rest of w is not written). */
+static void wcheck_model_now(int prim, const psp_model_vertex *v, int n, int weights) {
+    wcheck_hash(&g_wcheck_draw, &prim, sizeof prim);
+    wcheck_hash(&g_wcheck_draw, &n, sizeof n);
+    for (int i = 0; i < n; i++) {
+        wcheck_hash(&g_wcheck_draw, v[i].pos, sizeof v[i].pos);
+        wcheck_hash(&g_wcheck_draw, v[i].nrm, sizeof v[i].nrm);
+        wcheck_hash(&g_wcheck_draw, &v[i].rgba, sizeof v[i].rgba);
+        wcheck_hash(&g_wcheck_draw, &v[i].u, sizeof v[i].u);
+        wcheck_hash(&g_wcheck_draw, &v[i].v, sizeof v[i].v);
+        for (int k = 0; k < weights; k++) wcheck_hash(&g_wcheck_draw, &v[i].w[k], sizeof v[i].w[k]);
+    }
+}
+#define wcheck_model(prim, v, n, weights) do { if (g_wcheck_leg) wcheck_model_now((prim), (v), (n), (weights)); } while (0)
+/* The direct model path writes psp_gpu_vertex into the backend's memory: 52
+ * bytes each, no padding. */
+static void wcheck_gpu_now(int prim, const psp_gpu_vertex *v, int n, int weights) {
+    wcheck_hash(&g_wcheck_draw, &prim, sizeof prim);
+    wcheck_hash(&g_wcheck_draw, &n, sizeof n);
+    for (int i = 0; i < n; i++) {
+        wcheck_hash(&g_wcheck_draw, v[i].pos, sizeof v[i].pos);
+        wcheck_hash(&g_wcheck_draw, v[i].nrm, sizeof v[i].nrm);
+        wcheck_hash(&g_wcheck_draw, &v[i].rgba, sizeof v[i].rgba);
+        wcheck_hash(&g_wcheck_draw, &v[i].u, sizeof v[i].u);
+        wcheck_hash(&g_wcheck_draw, &v[i].v, sizeof v[i].v);
+        for (int k = 0; k < weights; k++) wcheck_hash(&g_wcheck_draw, &v[i].w[k], sizeof v[i].w[k]);
+    }
+}
+#define wcheck_gpu(prim, v, n, weights) do { if (g_wcheck_leg) wcheck_gpu_now((prim), (v), (n), (weights)); } while (0)
+/* The backend's flush at a list's end, as a marker in the same stream. */
+static void wcheck_finish_now(void) {
+    const uint32_t mark = 0xF1u;
+    wcheck_hash(&g_wcheck_draw, &mark, sizeof mark);
+}
+#define wcheck_finish() do { if (g_wcheck_leg) wcheck_finish_now(); } while (0)
 
 /* PSPRECOMP_GE_REPUSH=1 hands the texture and pixel state to the backend at
  * every draw, as the code did before the families' generations existed: the
@@ -3127,6 +3257,7 @@ static void emit_point_line(const psp_render_backend *be, clipvert p[2], int n) 
         v[i].z = g_tl.depth_clamp ? fmaxf(0, fminf(65535, z)) : z;
         v[i].inv_w = 1.0f / p[i].c[3];
     }
+    wcheck_draw(n == 1 ? PSP_PRIM_POINTS : PSP_PRIM_LINES, v, n);
     be->draw(n == 1 ? PSP_PRIM_POINTS : PSP_PRIM_LINES, v, n);
 }
 
@@ -3234,6 +3365,7 @@ static void emit_tri(const psp_render_backend *be, const clipvert tri[3], int fl
         for (int i = 0; i < n; i++) p[i].rgba = tri[2].v.rgba;
     for (int i = 1; i + 1 < n; i++) {
         const psp_vertex t[3] = { p[0], p[i], p[i + 1] };
+        wcheck_draw(PSP_PRIM_TRIANGLES, t, 3);
         be->draw(PSP_PRIM_TRIANGLES, t, 3);
     }
 }
@@ -4098,6 +4230,7 @@ static void emit_tri_indexed(const psp_render_backend *be, const psp_vertex *v,
         if (g_tl.depth_clamp) t[k].z = clamp_screen_z(t[k].z);
     }
     if (tri_culled(t, flip)) return;
+    wcheck_draw(PSP_PRIM_TRIANGLES, t, 3);
     be->draw(PSP_PRIM_TRIANGLES, t, 3);
 }
 
@@ -4579,7 +4712,7 @@ static void draw_model_batches(const psp_render_backend *be, uint32_t type, uint
         const uint64_t _m1 = ge_prof_now();
         uint32_t decoded = o ? decode_model_gpu(vl, count, want_normal, weights, o) : 0;
         const uint64_t _m2 = ge_prof_now();
-        if (o) be->model_commit((int)type, (int)decoded);
+        if (o) { wcheck_gpu((int)type, o, (int)decoded, weights ? vl->w_fmt ? vl->w_n : 0 : 0); be->model_commit((int)type, (int)decoded); }
         if (g_prof_on > 0) { g_prof_m[PROF_DECODE] += _m2 - _m1; g_prof_m[PROF_APPEND] += _m1 - _m0 + ge_prof_now() - _m2; }
         if (g_tl.fog_enable) g_fog_verts += decoded;
         if (g_tl.lighting)   g_lit_verts += decoded;
@@ -4600,6 +4733,7 @@ static void draw_model_batches(const psp_render_backend *be, uint32_t type, uint
             decoded += lead;
         }
         const uint64_t _m1 = ge_prof_now();
+        wcheck_model((int)type, mv, (int)decoded, weights ? vl->w_fmt ? vl->w_n : 0 : 0);
         be->draw_model((int)type, mv, (int)decoded, &xs);
         if (g_prof_on > 0) { const uint64_t _m2 = ge_prof_now(); g_prof_m[PROF_DECODE] += _m1 - _m0; g_prof_m[PROF_APPEND] += _m2 - _m1; }
         g_model_verts += decoded;
@@ -4884,6 +5018,7 @@ static void emit_batch(const psp_render_backend *be, uint32_t type,
             emit_point_line(be, p, (int)size);
         }
     } else {
+        wcheck_draw((int)type, v, (int)n);
         be->draw((int)type, v, (int)n);
     }
 }
@@ -5215,6 +5350,7 @@ static void imm_vertex(uint32_t arg) {
     push_texture_state(0);
     push_pixel_state();
     g_imm_draws++;
+    wcheck_draw(out_type, g_imm.v, need);
     psp_render_current()->draw(out_type, g_imm.v, need);
     /* Lists start over; strips and fans keep their window for the next one. */
     if (g_imm.type == PSP_PRIM_POINTS || g_imm.type == PSP_PRIM_LINES ||
@@ -5317,6 +5453,7 @@ static void draw_prim(uint32_t type, uint32_t count) {
 
         if (texdraw_hit() || wilduv_hit(v, decoded)) texdraw_dump(PRIM_NAME[type & 7], v, decoded);
         if (drawlog_left()) drawlog_through_batch(type, v, decoded, done, &vl, has_uv);
+        wcheck_draw((int)type, v, (int)decoded);
         be->draw((int)type, v, (int)decoded);
         done = batch_next(type, done, decoded, lead, count);
     }
@@ -5808,6 +5945,7 @@ static void ge_callback(int cbid, int finish, uint32_t id, uint32_t pc) {
      * them, as it was inline, every time (step 3). */
     ge_quiesce();
     /* Guest code is about to read what the GE drew. */
+    wcheck_finish();
     psp_render_current()->finish();
     const uint32_t a2 = psp_sysmem_compiled_sdk() >= 0x02000011u ? pc : 0;
     const int was = psp_sched_set_dispatch(0);
@@ -6497,6 +6635,7 @@ static int run_finish(ge_queue *q, uint32_t arg, uint64_t t0) {
         /* A sync point's FINISH flushes what came before it and the
          * list goes on: no finish handler, no capture snapshot, and
          * the list is not done. The END after it clears the mark. */
+        wcheck_finish();
         psp_render_current()->finish();
         return 0;
     }
@@ -6511,6 +6650,7 @@ static int run_finish(ge_queue *q, uint32_t arg, uint64_t t0) {
          * here, at the FINISH, and resumes at the END after it. A
          * sceGeContinue that came first (from the signal handler)
          * lets it through; not measured. */
+        wcheck_finish();
         psp_render_current()->finish();
         if (q->cont_early) { q->cont_early = 0; return 0; }
         /* A capture's replay has no guest to call sceGeContinue, so
@@ -6528,6 +6668,7 @@ static int run_finish(ge_queue *q, uint32_t arg, uint64_t t0) {
      * never noticed because it draws each primitive immediately and
      * has nothing to batch. A backend that accumulates geometry has no
      * flush point without this, so its batch spans a whole frame. */
+    wcheck_finish();
     psp_render_current()->finish();
     /* The END after it is the list's last word. The walk stops here, but
      * the GE runs that END, so its register holds it (sceGeGetCmd). */
@@ -6554,6 +6695,7 @@ static int run_end(ge_queue *q, uint64_t t0) {
         /* Preserve the old bare-END fallback. Normal completed lists
          * stop at FINISH above and never reach their trailing END. */
         cap_snapshot_memory();
+        wcheck_finish();
         psp_render_current()->finish();
         ge_x_done(q, t0);
         return 1;
@@ -7968,6 +8110,250 @@ int psp_ge_drain_all(void) {
     return walker;
 }
 
+/* ---- the walker cross-check, the list side (step 11) ----------------------
+ *
+ * See the header beside ge_check for what is compared and what is left out.
+ * One list may change all of this: the registers, the GE's times, the events,
+ * the command words, the immediate-mode vertex in progress, and its own queue
+ * entry. The caches derived from the registers are not copied -- a restore
+ * invalidates them exactly as psp_ge_state_load does.
+ */
+typedef struct {
+    ge_queue q;
+    uint8_t  tl[sizeof g_tl];
+    uint8_t  ge[sizeof g_ge];
+    uint8_t  imm[sizeof g_imm];
+    uint32_t cmd[256];
+    uint64_t ge_t, ge_back, fifo[GE_FIFO_PRIMS];
+    unsigned fifo_i;
+    ge_event ev[GE_EVENTS];
+    unsigned ev_head, ev_n;
+    int      ev_held, xfull, hang;
+} ge_check_saved;
+static ge_check_saved *g_saved;
+static uint8_t *g_saved_vram;      /* the image both legs draw into */
+
+/* PSPRECOMP_GE_CHECK_PERTURB=1: the test-only switch that flips one bit of the
+ * walker leg's state before it is hashed, so a run must report a difference
+ * and the check is shown to fire. Never set in a real run. */
+static int wcheck_perturb(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("PSPRECOMP_GE_CHECK_PERTURB"); on = e && *e && *e != '0'; }
+    return on;
+}
+
+/* The state hash, in parts so a difference says which one: the transform
+ * registers, the GE's registers and counters, the command words, the GE's
+ * times, the immediate-mode vertex in progress, and the list's queue entry. */
+typedef struct { uint64_t part[6]; } wcheck_state;
+static const char *const wcheck_state_names[6] = { "tl", "ge", "cmd", "time", "imm", "queue" };
+static wcheck_state wcheck_state_hash(int leg, const ge_queue *q) {
+    wcheck_state s;
+    uint8_t ge[sizeof g_ge];
+    memcpy(ge, &g_ge, sizeof g_ge);
+    if (leg == 2 && wcheck_perturb()) ge[0] ^= 1;     /* one byte, the walker leg only */
+    s.part[0] = 0xcbf29ce484222325ull; wcheck_hash(&s.part[0], &g_tl, sizeof g_tl);
+    s.part[1] = 0xcbf29ce484222325ull; wcheck_hash(&s.part[1], ge, sizeof ge);
+    s.part[2] = 0xcbf29ce484222325ull; wcheck_hash(&s.part[2], g_ge_cmd, sizeof g_ge_cmd);
+    s.part[3] = 0xcbf29ce484222325ull;
+    wcheck_hash(&s.part[3], &g_ge_t, sizeof g_ge_t);
+    wcheck_hash(&s.part[3], &g_ge_back, sizeof g_ge_back);
+    wcheck_hash(&s.part[3], g_ge_fifo, sizeof g_ge_fifo);
+    wcheck_hash(&s.part[3], &g_ge_fifo_i, sizeof g_ge_fifo_i);
+    s.part[4] = 0xcbf29ce484222325ull; wcheck_hash(&s.part[4], &g_imm, sizeof g_imm);
+    /* The list's own entry: where its walk stopped, what it left on the CALL
+     * stack, whether it is done or stopped at a pause. memsets it at enqueue,
+     * so its padding is zero too. */
+    s.part[5] = 0xcbf29ce484222325ull; wcheck_hash(&s.part[5], q, sizeof *q);
+    return s;
+}
+/* 1 when the two states agree; what differs is named in `what`. */
+static int wcheck_state_same(const wcheck_state *a, const wcheck_state *b, char *what, size_t n) {
+    int same = 1;
+    what[0] = 0;
+    for (int i = 0; i < 6; i++)
+        if (a->part[i] != b->part[i]) {
+            same = 0;
+            const size_t at = strlen(what);
+            snprintf(what + at, n - at, "%s%s", at ? "+" : "", wcheck_state_names[i]);
+        }
+    return same;
+}
+static uint64_t wcheck_event_hash(void) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned i = 0; i < g_ev_n; i++) {
+        const ge_event *e = ev_at(i);
+        /* Field by field: the struct's padding is never written. */
+        wcheck_hash(&h, &e->kind, sizeof e->kind);
+        wcheck_hash(&h, &e->finish, sizeof e->finish);
+        wcheck_hash(&h, &e->cbid, sizeof e->cbid);
+        wcheck_hash(&h, &e->qid, sizeof e->qid);
+        wcheck_hash(&h, &e->code, sizeof e->code);
+        wcheck_hash(&h, &e->pc, sizeof e->pc);
+        wcheck_hash(&h, &e->start, sizeof e->start);
+        wcheck_hash(&h, &e->at, sizeof e->at);
+    }
+    wcheck_hash(&h, &g_ev_head, sizeof g_ev_head);
+    wcheck_hash(&h, &g_ev_n, sizeof g_ev_n);
+    wcheck_hash(&h, &g_ev_held, sizeof g_ev_held);
+    return h;
+}
+
+static void wcheck_save(ge_queue *q) {
+    g_saved->q = *q;
+    memcpy(g_saved->tl, &g_tl, sizeof g_tl);
+    memcpy(g_saved->ge, &g_ge, sizeof g_ge);
+    memcpy(g_saved->imm, &g_imm, sizeof g_imm);
+    memcpy(g_saved->cmd, g_ge_cmd, sizeof g_ge_cmd);
+    g_saved->ge_t = g_ge_t; g_saved->ge_back = g_ge_back;
+    memcpy(g_saved->fifo, g_ge_fifo, sizeof g_ge_fifo); g_saved->fifo_i = g_ge_fifo_i;
+    memcpy(g_saved->ev, g_ev, sizeof g_ev);
+    g_saved->ev_head = g_ev_head; g_saved->ev_n = g_ev_n; g_saved->ev_held = g_ev_held;
+    g_saved->xfull = g_ge_xfull; g_saved->hang = g_ge_hang;
+    memcpy(g_saved_vram, psp_mem.vram, PSP_VRAM_SIZE);
+    g_wcheck_kept_n = 0;
+}
+
+static void wcheck_restore(ge_queue *q) {
+    *q = g_saved->q;
+    memcpy(&g_tl, g_saved->tl, sizeof g_tl);
+    memcpy(&g_ge, g_saved->ge, sizeof g_ge);
+    memcpy(&g_imm, g_saved->imm, sizeof g_imm);
+    memcpy(g_ge_cmd, g_saved->cmd, sizeof g_ge_cmd);
+    g_ge_t = g_saved->ge_t; g_ge_back = g_saved->ge_back;
+    memcpy(g_ge_fifo, g_saved->fifo, sizeof g_ge_fifo); g_ge_fifo_i = g_saved->fifo_i;
+    memcpy(g_ev, g_saved->ev, sizeof g_ev);
+    g_ev_head = g_saved->ev_head; ev_set_n(g_saved->ev_n); ev_set_held(g_saved->ev_held);
+    g_ge_xfull = g_saved->xfull; g_ge_hang = g_saved->hang;
+    /* The image the inline leg drew into, back: the depth test and blending
+     * read it, so a second leg over it would differ for the wrong reason.
+     * The module image is not in VRAM, so the whole-region copy is safe; the
+     * write generations go on, as for any guest write. */
+    memcpy(psp_mem.vram, g_saved_vram, PSP_VRAM_SIZE);
+    psp_mem_mark_write(PSP_VRAM_BASE, PSP_VRAM_SIZE);
+    /* And whatever a transfer wrote outside VRAM, newest kept range first:
+     * two transfers may have written the same bytes. */
+    for (unsigned i = g_wcheck_kept_n; i-- > 0;) {
+        void *p = psp_mem_ptr(g_wcheck_kept[i].addr, g_wcheck_kept[i].len);
+        if (p) {
+            memcpy(p, g_wcheck_kept[i].data, g_wcheck_kept[i].len);
+            psp_mem_mark_write(g_wcheck_kept[i].addr, g_wcheck_kept[i].len);
+        }
+        free(g_wcheck_kept[i].data);
+        g_wcheck_kept[i].data = NULL;
+    }
+    g_wcheck_kept_n = 0;
+    if (g_wcheck_kept_lost) {
+        fprintf(stderr, "GE check: a transfer destination could not be kept; the legs may differ\n");
+        g_wcheck_kept_lost = 0;
+    }
+    /* The caches of the registers are the old state's now: the same
+     * invalidation psp_ge_state_load does. */
+    g_bone16_ok = 0;
+    g_xf_gen++; g_xs_gen++; g_tex_gen++; g_pix_gen++;
+    memset(&g_light_eye_from, 0, sizeof g_light_eye_from);
+    ge_t_publish();
+}
+
+/* Point the backend at what the restored registers name, before a leg: both
+ * legs must start from the same target and depth. The scissor only when the
+ * GE has one (g_ge.sc_set): a state that never wrote SCISSOR2 would otherwise
+ * push 0,0,0,0 over the backend's own bounds and every draw after it would
+ * land in one pixel -- which psp_ge_sync_backend does, rightly, for a fresh
+ * backend after a state load, and wrongly here. */
+static void wcheck_sync_backend(void) {
+    const psp_render_backend *be = psp_render_current();
+    be->set_target(ge_fb_address(g_ge.fbp), g_ge.fbw, (int)g_ge.fbfmt);
+    if (g_ge.sc_set) be->set_scissor(g_ge.sc_x0, g_ge.sc_y0, g_ge.sc_x1, g_ge.sc_y1);
+    psp_render_set_depth_buffer(g_ge.zbp, g_ge.zbw);
+}
+
+/* A few numbers from one leg, printed with a difference: the state hash says
+ * that something differs, these say what the walk did. */
+typedef struct { uint64_t commands, ge_t, ge_back; uint32_t list; int done, xdone, signal, xpaused, hung; } wcheck_brief;
+static wcheck_brief wcheck_brief_now(const ge_queue *q) {
+    return (wcheck_brief){ g_ge.commands, g_ge_t, g_ge_back, q->list, q->done, q->xdone, q->signal, q->xpaused, q->hung };
+}
+static void wcheck_brief_print(const wcheck_brief *a, const wcheck_brief *b) {
+    fprintf(stderr, "    inline: commands %llu, ge_t %llu, back %llu, list %08X, done %d xdone %d signal %d xpaused %d hung %d\n",
+            (unsigned long long)a->commands, (unsigned long long)a->ge_t, (unsigned long long)a->ge_back,
+            a->list, a->done, a->xdone, a->signal, a->xpaused, a->hung);
+    fprintf(stderr, "    walker: commands %llu, ge_t %llu, back %llu, list %08X, done %d xdone %d signal %d xpaused %d hung %d\n",
+            (unsigned long long)b->commands, (unsigned long long)b->ge_t, (unsigned long long)b->ge_back,
+            b->list, b->done, b->xdone, b->signal, b->xpaused, b->hung);
+}
+
+/* Run one capture list inline and on the walker, from the same state, and
+ * count the difference. 1 when the list ran (the caller then does not run it
+ * again), 0 when the check could not be made (no memory, or no park) and the
+ * caller runs it as it would have. */
+static int wcheck_replay(ge_queue *q) {
+    if (!g_saved) g_saved = malloc(sizeof *g_saved);
+    if (!g_saved_vram) g_saved_vram = malloc(PSP_VRAM_SIZE);
+    if (!g_saved || !g_saved_vram) return 0;      /* a debug check with no memory: run as before */
+
+    const int was_parked = g_wk.parked;
+    /* The inline leg needs the walker out of the way: the A/B's park
+     * (psp_ge_walker_request), applied now because the lock is ours. */
+    if (!was_parked) { psp_ge_walker_request(0); ge_walk_apply(); }
+    if (!g_wk.parked) {
+        __atomic_store_n(&g_ge_walk_req, -1, __ATOMIC_RELEASE);
+        return 0;
+    }
+
+    wcheck_save(q);
+
+    g_wcheck_leg = 1;
+    wcheck_draw_begin();
+    wcheck_sync_backend();
+    run_list(q);
+    const wcheck_state s1 = wcheck_state_hash(1, q);
+    const uint64_t h1e = wcheck_event_hash(), h1d = g_wcheck_draw;
+    const wcheck_brief b1 = wcheck_brief_now(q);
+    g_wcheck_leg = 0;
+
+    wcheck_restore(q);
+
+    psp_ge_walker_request(1); ge_walk_apply();
+    g_wcheck_leg = 2;
+    wcheck_draw_begin();
+    wcheck_sync_backend();
+    if (!ge_walk_list_elsewhere(q)) run_list(q);   /* no walker after all: inline, as before */
+    const wcheck_state s2 = wcheck_state_hash(2, q);
+    const uint64_t h2e = wcheck_event_hash(), h2d = g_wcheck_draw;
+    const wcheck_brief b2 = wcheck_brief_now(q);
+    g_wcheck_leg = 0;
+
+    if (was_parked) { psp_ge_walker_request(0); ge_walk_apply(); }
+
+    char state_what[64];
+    const int state_same = wcheck_state_same(&s1, &s2, state_what, sizeof state_what);
+    const int bad = !state_same || h1e != h2e || h1d != h2d;
+    g_wcheck_lists++; g_check_n++;
+    if (bad) {
+        g_wcheck_bad++; g_check_bad++;
+        if (g_wcheck_bad <= 8) {
+            fprintf(stderr, "GE check: list %08X differs:", g_saved->q.origin);
+            if (!state_same) fprintf(stderr, " state %s", state_what);
+            if (h1e != h2e) fprintf(stderr, " events");
+            if (h1d != h2d) fprintf(stderr, " draws");
+            fprintf(stderr, "\n");
+            for (int i = 0; i < 6; i++)
+                if (s1.part[i] != s2.part[i])
+                    fprintf(stderr, "    %-6s inline %016llx walker %016llx\n", wcheck_state_names[i],
+                            (unsigned long long)s1.part[i], (unsigned long long)s2.part[i]);
+            if (h1e != h2e)
+                fprintf(stderr, "    %-6s inline %016llx walker %016llx\n", "events",
+                        (unsigned long long)h1e, (unsigned long long)h2e);
+            if (h1d != h2d)
+                fprintf(stderr, "    %-6s inline %016llx walker %016llx\n", "draws",
+                        (unsigned long long)h1d, (unsigned long long)h2d);
+            wcheck_brief_print(&b1, &b2);
+        }
+    }
+    return 1;
+}
+
 /* Replay one captured list. Deliberately not sceGeListEnQueue: that reads its
  * arguments from guest registers and hands back an id nobody here has any use
  * for. This is the same machinery underneath -- a queue slot, then run it --
@@ -7986,7 +8372,15 @@ void psp_ge_replay_list(uint32_t list, uint32_t stall, uint32_t base) {
     q->base = base;
     q->origin = list & ~3u;
     g_ge.lists++;
-    if (!ge_walk_list_elsewhere(q) && !g_ge_walking) run_list(q);
+    /* The walker cross-check (step 11): with the check on and a walker
+     * running, the list runs twice and is compared, and the second leg's
+     * result is what stays. It keeps to the replay path, so a normal run
+     * pays nothing for it. */
+    int checked = 0;
+    if (ge_check() && g_wk.running && !g_tl_in && !g_ge_in_cb &&
+        !(g_ev_held && g_ev_n && g_ev[g_ev_head].kind == GE_EV_HANDLER))
+        checked = wcheck_replay(q);
+    if (!checked && !ge_walk_list_elsewhere(q) && !g_ge_walking) run_list(q);
     ge_leave();
 }
 

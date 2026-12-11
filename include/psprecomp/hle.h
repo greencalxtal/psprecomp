@@ -441,6 +441,12 @@ size_t psp_ge_state_size(void);
 void   psp_ge_state_save(void *buf);
 void   psp_ge_state_load(const void *buf);
 
+/* The walker cross-check's counts (PSPRECOMP_GE_CHECK; docs/ge_walker_cpu1.md
+ * 6.2): capture lists compared inline against the walker, and how many of them
+ * differed; *different is written when it is not NULL. 0 lists when the check
+ * never ran -- the switch off, or no walker to compare with. */
+uint64_t psp_ge_check_walker(uint64_t *different);
+
 /* Push the restored registers at the backend. Loading state tells the GE what
  * it believes; only a register write tells the backend, so a replay has to do
  * this explicitly or its pixels land wherever the backend was last pointed. */

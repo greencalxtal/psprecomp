@@ -180,6 +180,15 @@ foreach(value "2,2" "5,2" "2," "-1" "2,no" "4294967296")
              COMMAND test_ge_capture invalid capture-invalid-${id} "${value}")
 endforeach()
 
+# The walker cross-check (step 11): a capture written and replayed, every list
+# inline and on the walker, 0 different; the second run perturbs the walker leg
+# by one bit, so the check must report it.
+add_executable(test_ge_walker_check test_ge_walker_check.c)
+target_link_libraries(test_ge_walker_check PRIVATE psprecomp)
+add_test(NAME ge_walker_check COMMAND test_ge_walker_check normal)
+add_test(NAME ge_walker_check_perturb COMMAND test_ge_walker_check perturb)
+set_tests_properties(ge_walker_check ge_walker_check_perturb PROPERTIES TIMEOUT 120)
+
 add_executable(test_msgdialog test_msgdialog.c)
 target_link_libraries(test_msgdialog PRIVATE psprecomp)
 add_test(NAME msgdialog COMMAND test_msgdialog)
