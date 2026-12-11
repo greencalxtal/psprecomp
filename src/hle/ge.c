@@ -1179,8 +1179,24 @@ static void dump_interpreter_profile(FILE *out) {
     const double dec = prof_ms((double)g_prof_m[PROF_DECODE], cyc_per_ns);
     const double app = prof_ms((double)g_prof_m[PROF_APPEND], cyc_per_ns);
     const double st = prof_ms((double)g_prof_m[PROF_PIXEL_STATE], cyc_per_ns);
-    fprintf(out, "GE interpreter: %.1f ms in %llu list run(s): model decode %.1f ms (%.0f%%), backend append %.1f ms (%.0f%%), pixel-state pushes %.1f ms (%.0f%%), the rest of the walk %.1f ms (%.0f%%)\n",
-            total, (unsigned long long)g_prof_lists, dec, 100*dec/total, app, 100*app/total, st, 100*st/total, total-dec-app-st, 100*(total-dec-app-st)/total);
+    /* S3's split, derived from the counters above and nothing new: PRIM's own
+     * total less every part of it that is named below leaves PRIM's dispatch
+     * (path choice, layout, timeline, the marks); the rest of the walk is the
+     * other PRIM work, the state commands and the fetch. No mark is added, so
+     * this costs nothing when the profile is off. */
+    const double prim = prof_ms((double)g_prof_op[GE_PRIM], cyc_per_ns);
+    const double named = dec + app + st
+        + prof_ms((double)g_prof_m[PROF_TEXTURE], cyc_per_ns)
+        + prof_ms((double)g_prof_m[PROF_XFORM_STATE], cyc_per_ns)
+        + prof_ms((double)g_prof_m[PROF_PRELUDE], cyc_per_ns)
+        + prof_ms((double)g_prof_m[PROF_CPU_XFORM], cyc_per_ns)
+        + prof_ms((double)g_prof_m[PROF_THROUGH], cyc_per_ns)
+        + prof_ms((double)g_prof_m[PROF_AFTER], cyc_per_ns);
+    const double disp = prim > named ? prim - named : 0.0;
+    const double rest = total - dec - app - st - disp;
+    fprintf(out, "GE interpreter: %.1f ms in %llu list run(s): model decode %.1f ms (%.0f%%), backend append %.1f ms (%.0f%%), pixel-state pushes %.1f ms (%.0f%%), PRIM dispatch %.1f ms (%.0f%%), the rest of the walk (other PRIM work, state, fetch) %.1f ms (%.0f%%)\n",
+            total, (unsigned long long)g_prof_lists, dec, 100*dec/total, app, 100*app/total, st, 100*st/total,
+            disp, 100*disp/total, rest, 100*rest/total);
     uint64_t opsum = 0; for (int i = 0; i < 256; i++) opsum += g_prof_op[i];
     fprintf(out, "    inside PRIM as well: texture push %.1f ms, transform-state fill %.1f ms, draw prelude %.1f ms; outside every command (fetch, stall test, dispatch): %.1f ms\n",
             prof_ms((double)g_prof_m[PROF_TEXTURE], cyc_per_ns), prof_ms((double)g_prof_m[PROF_XFORM_STATE], cyc_per_ns),
