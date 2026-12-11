@@ -28,6 +28,13 @@ target_link_libraries(test_runtime_inline PRIVATE psprecomp)
 target_compile_definitions(test_runtime_inline PRIVATE psp_mem_inline=1)
 add_test(NAME runtime_inline COMMAND test_runtime_inline)
 
+# The draw stream (S3 V1): append and consume in order, the ring wrapping, a
+# full ring refusing and counting, and the frame boundary dropping what is
+# left. Synthetic records only.
+add_executable(test_draw_stream test_draw_stream.c)
+target_link_libraries(test_draw_stream PRIVATE psprecomp)
+add_test(NAME draw_stream COMMAND test_draw_stream)
+
 add_executable(test_container test_container.c)
 target_link_libraries(test_container PRIVATE allegrex_core)
 add_test(NAME container COMMAND test_container)

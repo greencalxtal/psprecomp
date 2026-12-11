@@ -356,6 +356,126 @@ enum { PSP_MODEL_PLAIN = 1,             /* skinned vertices too, and only what p
                                          * otherwise, as ge.c's texgen_uv: u = tex_w * gen[0], v = tex_h * gen[1],
                                          * with the UV source divided by tex_w and tex_h (1 for 0) first. */
 
+/* ---- the draw stream (S3 V1) ------------------------------------------------
+ *
+ * A host-side stream of model draws beside the GE list: the guest's list build
+ * appends one record per draw in program order, and the walker takes them at
+ * the single command word left in the list at the same position
+ * (docs/render_path_s3.md section 3.1). Nothing uses it yet -- the type and
+ * the append/consume are here so that the two sides can be written against one
+ * contract without moving the list.
+ *
+ * The record is what the model path reads for one draw: ge.c's draw_prim
+ * arguments (the primitive type and its vertex count), decode_model_gpu's
+ * inputs from g_ge (the vertex and index addresses, the vertex type and the
+ * layout it makes, the material colour, the texture size and the UV
+ * transform), draw_model_batches' own choices (the normal, the plain
+ * transform), and the generation of the psp_xform_state the walker has when it
+ * takes the record. Beside those, the guest batch's provenance -- object,
+ * primitive range, material, matrix index -- and its clip result, which the
+ * oracle reads and the later steps will.
+ */
+typedef struct {
+    /* Order: the append fills this with the record's number in the stream
+     * (0, 1, 2, ... since init, wrapping). The consumer checks it is the next
+     * one, so a record taken out of order is seen rather than drawn. */
+    uint32_t seq;
+
+    /* The draw, as ge.c's draw_prim takes it: the GE primitive type
+     * (PSP_PRIM_*) and the vertex count. */
+    uint32_t prim, count;
+
+    /* Vertex source and index source, as decode_model_gpu reads them from
+     * g_ge: where the vertices start, where the indices start (0 when
+     * VT_INDEX is 0), and the vertex type. */
+    uint32_t vaddr, iaddr, vtype;
+
+    /* The layout vertex_layout(vtype) makes, and the decode reads: the
+     * vertex's stride, the byte offsets of its components (-1: absent), the
+     * weight format and count, one vertex set's size and the number of sets. */
+    int32_t stride, pos_off, tex_off, col_off, norm_off, w_fmt, w_n, set_stride, morph_n;
+
+    /* draw_model_batches' own choices: the normal is read (lighting, or
+     * shade mapping), and the backend takes the whole transform
+     * (PSP_MODEL_PLAIN). */
+    uint32_t want_normal, plain;
+
+    /* psp_xform_state.gen when the record was made: the walker's state must
+     * have the same generation, or record and list are out of step. A
+     * consumer with no state ignores it. */
+    uint32_t xs_gen;
+
+    /* What decode_model_gpu reads besides the vertex bytes: the material
+     * colour, the texture size, and the UV axes' scale and offset. */
+    uint32_t colour, tex_w, tex_h;
+    float    tex_scale_u, tex_offset_u, tex_scale_v, tex_offset_v;
+
+    /* The guest's batch, from mgp_clip's primitive array (guest 0x10580,
+     * 0x20-byte records): the object (+16), the range of primitive records
+     * this draw covers, and from its first record the material (+8) and the
+     * matrix index the list build emitted (0: none). The model path does not
+     * read these today; the oracle does, and V2 will. */
+    uint32_t object, prim_first, prim_count, material, matrix;
+
+    /* The clip result: the OR of the vertices' clip masks (mgp_clip's
+     * m_frust | m_near | m_gb); 0 when every vertex was inside the frustum,
+     * the near plane and the guard band. prim_count is what the clipper
+     * kept. */
+    uint32_t clip;
+} psp_draw_record;
+
+/* The stream: a ring of records with one producer (the guest) and one
+ * consumer (the walker), no lock. The producer writes a record and then
+ * publishes the head with release; the consumer reads the head with acquire,
+ * copies, and publishes the tail. The counters are monotonic and compared
+ * modulo 2^32 (head - tail is the depth), so a long run wraps without a
+ * special case.
+ *
+ * The ring is the caller's, and must be static storage: the save state keeps
+ * it (psp_draw_stream_state_keep) and a kept variable is put back at its
+ * address. */
+typedef struct {
+    psp_draw_record *records;
+    uint32_t capacity;          /* a power of two */
+    uint32_t head, tail;        /* appended, consumed; read and written atomically */
+    uint32_t dropped;           /* appends refused (ring full), and frame leftovers */
+} psp_draw_stream;
+
+/* Give the stream a ring. Returns 0, or -1 when records is NULL or capacity is
+ * not a power of two of at least 2. */
+int      psp_draw_stream_init(psp_draw_stream *s, psp_draw_record *records, uint32_t capacity);
+
+/* The producer, on the guest side: copy r into the ring, fill its seq, and
+ * publish it. Answers 1, or 0 when the ring is full (dropped grows; the record
+ * is lost, and the caller must know before it leaves the list word that would
+ * have taken it). */
+int      psp_draw_stream_append(psp_draw_stream *s, const psp_draw_record *r);
+
+/* The consumer, on the walker side: take the oldest record into r, in order.
+ * Answers 1, or 0 when the stream is empty. */
+int      psp_draw_stream_consume(psp_draw_stream *s, psp_draw_record *r);
+
+/* Records waiting between the two sides. A snapshot: it changes under it. */
+uint32_t psp_draw_stream_depth(const psp_draw_stream *s);
+
+/* The frame boundary: drop and count whatever the frame left, and start the
+ * next frame at the producer's position. Answers how many were dropped (0
+ * normally -- a non-zero count is a lost draw, kept visible rather than drawn
+ * into the next frame). Call it where the frame has ended for both sides, as
+ * the save point is taken; the producer may keep appending, and those records
+ * are not touched. */
+uint32_t psp_draw_stream_frame(psp_draw_stream *s);
+
+/* The save state (S3 risk R2): the stream is kept in the state, not required
+ * empty. A state can be taken between an append and its consume -- the GE's
+ * own state is taken with the walker parked wherever it is in a list -- and
+ * the walker's list position and these records have to come back together, or
+ * the walker would take a record of another draw. The ring must be static
+ * storage for the same reason it is kept: a kept variable is saved from, and
+ * put back at, its address. The GE registers the stream from its ge_keep
+ * (step 5); nothing calls this yet. */
+void     psp_draw_stream_state_keep(psp_draw_stream *s);
+
 typedef struct {
     const char *name;
 
@@ -451,6 +571,14 @@ typedef struct {
      * draw_model call. */
     psp_gpu_vertex *(*model_reserve)(int prim, int count, const psp_xform_state *xs);
     void (*model_commit)(int prim, int count);
+
+    /* Optional, with draw_model and the draw stream (S3 V1): one model draw as
+     * the stream records it, with the transform state the walker has at that
+     * point. Answers 1 when it took the draw whole -- the guest vertex and
+     * index range decoded and committed into its own memory -- and 0 when
+     * ge.c should fall back to decode_model_gpu / draw_model as it does now.
+     * NULL (every backend today): always that fallback. */
+    int  (*draw_record)(const psp_draw_record *r, const psp_xform_state *xs);
 } psp_render_backend;
 
 /* Select a backend by name ("software", "null", ...). Returns 0 on success,

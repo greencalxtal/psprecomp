@@ -37,6 +37,7 @@ add_library(psprecomp STATIC
     src/dispatch.c
     src/os.c
     src/render.c
+    src/draw_stream.c
     src/vfpu.c
     src/hle/hle.c
     src/hle/sysmem.c
