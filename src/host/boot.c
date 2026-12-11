@@ -1002,6 +1002,45 @@ static int select_renderer(const psp_settings *settings) {
     return BOOT_GO_ON;
 }
 
+/* The GE walker: a host thread of its own that walks display lists
+ * (docs/ge_walker_cpu1.md, 3.1; split step 8). The host starts it once the
+ * backend is chosen and stops it again before the backend and the memory go:
+ * explicitly on every path out of main, because a forced exit goes through
+ * _exit, which runs no atexit handler. PSPRECOMP_GE_WALKER=0 turns it off; the
+ * GL backend is refused, its context belongs to one thread and the walker is
+ * not it. On the Vita the port's display starts the walker on CPU1 (step 9),
+ * so this host only says so. */
+static int g_ge_walker_started;
+
+static void start_ge_walker(void) {
+#if defined(__vita__)
+    printf("GE walker: not started here (the Vita host starts it on CPU1)\n");
+#else
+    const char *e = getenv("PSPRECOMP_GE_WALKER");
+    if (e && *e && *e == '0') {
+        printf("GE walker: off (PSPRECOMP_GE_WALKER=0)\n");
+        return;
+    }
+    if (renderer_is_gl()) {
+        printf("GE walker: not started: the gl backend draws only on the thread "
+               "that holds its context\n");
+        return;
+    }
+    if (psp_ge_walker_start() != 0) {
+        fprintf(stderr, "GE walker: could not start its thread\n");
+        return;
+    }
+    g_ge_walker_started = 1;
+    printf("GE walker: on (host)\n");
+#endif
+}
+
+static void stop_ge_walker(void) {
+    if (!g_ge_walker_started) return;
+    g_ge_walker_started = 0;
+    psp_ge_walker_stop();
+}
+
 /* Presentation, before the module loads: the real-time clock anchors to
  * the moment it is enabled, and that moment should be the start of the
  * run rather than the end of the load. PSPRECOMP_WINDOW enables the SDL
@@ -1343,6 +1382,7 @@ int main(int argc, char **argv) {
     if (status != BOOT_GO_ON) return status;
     int windowed;
     if (start_presentation(&settings, &windowed) != 0) return 1;
+    start_ge_walker();
 
     install_watch();
     install_bad_hook();
@@ -1352,8 +1392,9 @@ int main(int argc, char **argv) {
     boot_outcome run = { .load_state = args.load_state };
     if (!run.load_state && settings.number[PSP_OPT_STATE_START]) run.load_state = quit_state();
     if (run.load_state) {
-        if (load_saved_state(run.load_state) != 0) return 1;
+        if (load_saved_state(run.load_state) != 0) { stop_ge_walker(); return 1; }
     } else if (boot_fresh(&m, &run) != 0) {
+        stop_ge_walker();
         return 1;
     }
 
@@ -1373,6 +1414,12 @@ int main(int argc, char **argv) {
      * long printing its diagnostics happened to take. */
     run.clock_realtime = psp_clock_realtime_stats(&run.clock_guest_us, &run.clock_wall_us);
     run.clock_held_us = psp_clock_held_us();
+
+    /* Guest execution has stopped, so the walker has nothing left to walk and
+     * the summary is about to read the GE state it writes. Stop it here, before
+     * the report and before the memory goes, on both ways out below (the
+     * live-threads one is _exit, which runs no atexit handler). */
+    stop_ge_walker();
 
     /* Disarm before the summary. Everything below reads guest memory --
      * dump_framebuffer, survey_vram, find_pointer -- and a trap armed for the
