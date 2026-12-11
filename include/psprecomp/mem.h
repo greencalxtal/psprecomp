@@ -216,13 +216,14 @@ void psp_write_f32_slow(uint32_t addr, float val);
  *
  * The state the wrappers read is mem.c's window map, exposed here because
  * that is where the fast path now lives. It is not API: nothing outside
- * mem.c and these wrappers may touch it.
+ * mem.c and these wrappers may touch it -- except a host that hands it to
+ * another module, which is why the declarations below are not behind the
+ * inline flag: on the Vita the phases inline the accessors too, and read the
+ * main program's state through pointers given at load (src/vita/stage_start.c).
  */
 #ifndef psp_mem_inline
 #define psp_mem_inline 0        /* a build may fix it with -Dpsp_mem_inline=1 */
 #endif
-
-#if psp_mem_inline || defined(PSPRECOMP_MEM_IMPL)
 
 /* The two windows mem.c's accessors answer from, and the write serial their
  * stores stamp. In the header because an inline store must do exactly what
@@ -235,6 +236,15 @@ typedef struct {
     uint32_t  store_span;   /* the same for a store */
 } psp_mem_window;
 
+extern psp_mem_window psp_mem_ram_window, psp_mem_module_window;
+/* Only through __atomic_*: two threads touch it (mem.c's block comment). */
+extern uint64_t psp_mem_write_stamp;
+/* The inline accessors' A/B gate (PSPRECOMP_MEM_AB builds): 1 runs the inline
+ * fast path. Defined in every build; nothing reads it without the gate. */
+extern int psp_mem_inline_ab;
+
+#if psp_mem_inline || defined(PSPRECOMP_MEM_IMPL)
+
 /* One new generation on the granules a store of `size` bytes at `off` touches
  * (at most two, as size <= 256). mem.c's stamp() is this function: the inline
  * store cannot drift from the out-of-line one. The serial is added to
@@ -246,13 +256,12 @@ static inline void psp_mem_stamp_write(uint64_t *written, uint32_t off, uint32_t
     uint64_t generation = __atomic_add_fetch(serial, 1, __ATOMIC_RELAXED);
     /* zero is the pristine-memory generation */
     if (!generation) generation = __atomic_add_fetch(serial, 1, __ATOMIC_RELAXED);
-    written[off >> 8] = generation;
-    written[(off + size - 1u) >> 8] = generation;
+    /* One store: an access under 256 bytes lands in one granule unless it
+     * straddles the boundary, and the readers take the newest of a range. */
+    const uint32_t first = off >> 8, last = (off + size - 1u) >> 8;
+    written[first] = generation;
+    if (last != first) written[last] = generation;
 }
-
-extern psp_mem_window psp_mem_ram_window, psp_mem_module_window;
-/* Only through __atomic_*: two threads touch it (mem.c's block comment). */
-extern uint64_t psp_mem_write_stamp;
 
 /* The window holding all `size` bytes at masked address `a` for a load
  * (store 0) or a store (store 1), or NULL. RAM is checked first: it holds the
@@ -270,8 +279,8 @@ static inline const psp_mem_window *psp_mem_window_at(uint32_t a, uint32_t size,
 
 #ifdef PSPRECOMP_MEM_AB
 /* A runtime A/B: 1 runs the inline fast path, 0 the out-of-line function.
- * Only a build that asks for it pays the branch; see PW_MEM_AB in the Vita host. */
-extern int psp_mem_inline_ab;
+ * Only a build that asks for it pays the branch; see PW_MEM_AB in the Vita host,
+ * and psp_mem_inline_ab's declaration above. */
 #endif
 
 #ifdef PSPRECOMP_COUNT_MEM
