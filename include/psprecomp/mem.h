@@ -94,7 +94,13 @@ uint32_t psp_mem_mapped_span(uint32_t addr);
  * Both are safe to call from another thread than the one writing (the GE
  * walker does): the serial is read atomically and never tears, and a
  * generation may lag a concurrent write -- what that means per reader is in
- * mem.c's write-generations comment. */
+ * mem.c's write-generations comment.
+ *
+ * With PSPRECOMP_MEM_SERIAL32=1 (mem.c reads it once, at startup, and prints
+ * which form was taken) the serial itself is 32-bit and the values these
+ * functions return are widened per read -- same change-since-snapshot
+ * answers, and before the first wrap (epoch 0) the very same numbers as the
+ * 64-bit form. Unset, everything above is the 64-bit form, unchanged. */
 uint64_t psp_mem_write_serial(void);
 uint64_t psp_mem_range_generation(uint32_t addr, uint32_t size);
 void     psp_mem_mark_write(uint32_t addr, uint32_t size);
@@ -258,6 +264,18 @@ typedef struct {
      * without new pw_api plumbing, but the windows it already reads carry
      * the choice. T46: both forms in one binary, paired in one run. */
     uint32_t  window64;
+    /* Which write serial the stamps take. Latched into both windows by
+     * mem.c's update_windows from PSPRECOMP_MEM_SERIAL32, read once there:
+     * 0 (the default) stamps the 64-bit atomic serial, generations stored
+     * whole; 1 stamps a 32-bit atomic serial (the low word of
+     * psp_mem_write_stamp, epoch in its high word) and stores only its low
+     * 32 bits in the granule table, widened back to 64 bits per read in
+     * mem.c. It lives in the windows for the same reason window64 does: a
+     * Vita phase inlines the accessors and reads the windows through
+     * pw_api's pointers, and psp_mem_stamp_write needs the choice per
+     * store. The correctness argument and its residual wrap risks are in
+     * mem.c's write-generations comment. */
+    uint32_t  serial32;
 } psp_mem_window;
 
 extern psp_mem_window psp_mem_ram_window, psp_mem_module_window;
@@ -274,12 +292,39 @@ extern int psp_mem_inline_ab;
  * store cannot drift from the out-of-line one. The serial is added to
  * atomically because the GE walker on CPU1 reads it from another thread of the
  * 32-bit A9, where a plain read-modify-write could lose an update (mem.c's
- * write-generations comment is the whole story). */
+ * write-generations comment is the whole story).
+ *
+ * serial32 (PSPRECOMP_MEM_SERIAL32, latched into the window by mem.c) takes
+ * the 32-bit form instead: one 32-bit atomic add on the serial's low word --
+ * a 64-bit add on the A9 is an LDREXD/STREXD loop, and the bench prices the
+ * 64-bit form at most of a store's extra cost over a load -- with the high
+ * word as an epoch, bumped by the writer whose add wraps the low word. The
+ * granule stores the low 32 bits only (zero-extended here); mem.c widens it
+ * back per read against the current epoch. Every host targeted is
+ * little-endian (see the accessors below), so the low word is the first
+ * uint32_t of the uint64_t serial and the epoch the second. The readers'
+ * side of the argument -- every comparison of a generation is a
+ * change-since-a-stored-snapshot test, which widening preserves -- is in
+ * mem.c's write-generations comment. Default (serial32 0): the 64-bit add
+ * above, unchanged. */
 static inline void psp_mem_stamp_write(uint64_t *written, uint32_t off, uint32_t size,
-                                       uint64_t *serial) {
-    uint64_t generation = __atomic_add_fetch(serial, 1, __ATOMIC_RELAXED);
-    /* zero is the pristine-memory generation */
-    if (!generation) generation = __atomic_add_fetch(serial, 1, __ATOMIC_RELAXED);
+                                       uint64_t *serial, int serial32) {
+    uint64_t generation;
+    if (serial32) {
+        uint32_t *const lo = (uint32_t *)(void *)serial;
+        uint32_t g = __atomic_add_fetch(lo, 1, __ATOMIC_RELAXED);
+        /* zero is the pristine-memory generation; wrapping the low word is
+         * also the epoch's cue to advance, by the writer who wrapped it. */
+        if (!g) {
+            __atomic_add_fetch(lo + 1, 1, __ATOMIC_RELAXED);
+            g = __atomic_add_fetch(lo, 1, __ATOMIC_RELAXED);
+        }
+        generation = g;
+    } else {
+        generation = __atomic_add_fetch(serial, 1, __ATOMIC_RELAXED);
+        /* zero is the pristine-memory generation */
+        if (!generation) generation = __atomic_add_fetch(serial, 1, __ATOMIC_RELAXED);
+    }
     /* One store: an access under 256 bytes lands in one granule unless it
      * straddles the boundary, and the readers take the newest of a range. */
     const uint32_t first = off >> 8, last = (off + size - 1u) >> 8;
@@ -360,7 +405,7 @@ extern uint64_t psp_mem_count[2][3];
         const uint32_t off = a - w->base;                                           \
         uint64_t *const written = w->written;                                       \
         memcpy(w->host + off, &val, sizeof(TYPE));                                  \
-        psp_mem_stamp_write(written, off, (uint32_t)sizeof(TYPE), &psp_mem_write_stamp); \
+        psp_mem_stamp_write(written, off, (uint32_t)sizeof(TYPE), &psp_mem_write_stamp, (int)w->serial32); \
     }
 
 PSP_MEM_INLINE_READ(uint8_t,  psp_read8,  psp_read8_slow)

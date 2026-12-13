@@ -77,7 +77,50 @@ int psp_mem_inline_ab = 1;
  *     framebuffer the CPU has since overwritten. One frame.
  * The reverse -- a generation ahead of every write -- needs a 64-bit read
  * torn across the high word: the atomic serial load rules it out for the
- * serial, and for a granule it would take 2^32 writes between the halves. */
+ * serial, and for a granule it would take 2^32 writes between the halves.
+ *
+ * PSPRECOMP_MEM_SERIAL32=1 (S2 step 5's first option; the alternative, a
+ * plain guest increment with a lock in the walker's transfers, is not taken:
+ * it needs a seqlock retry in every reader for a saving the bench has not
+ * separated from the atomic add's, while the 32-bit form keeps the W6
+ * guarantee -- two writers, never the same generation -- with one 32-bit
+ * atomic add). The serial's low word is then the counter and its high word
+ * an epoch bumped by the writer whose add wraps the low word; granules
+ * store the low 32 bits only and the readers below widen per read: a
+ * stored low is placed in the epoch window ending at the current serial
+ * (the largest epoch<<32|low not past it; pristine 0 stays 0). Before the
+ * first wrap the epoch is 0 and widening is the identity, so the values
+ * are today's exactly; the PC gates (GE_CHECK, the decode-memo check)
+ * run in that regime only and prove the equivalence, not the wrap.
+ *
+ * Why widening keeps every reader right. No production reader does
+ * arithmetic on a generation or orders two snapshots against each other;
+ * every comparison is change-since-a-stored-snapshot: gxm.c's import and
+ * present (range generation <= the serial taken at the last draw/import),
+ * its target fast path in bind_texture (> that serial), its texture cache
+ * (> the generation at decode), gxm_texture (!= the serial at the last
+ * setter call), render_gl.c's texcache_lookup (!= a content generation,
+ * == a validated serial), its row refresh (<= / > a content generation),
+ * gl_texture (== the bound serial), and the GE decode memo (== the whole
+ * key, generations included). A widened granule value lies in
+ * (now - 2^32, now] and is never below the true serial that wrote it, and
+ * a snapshot taken through these same readers is never above the serial
+ * at its read; so a granule rewritten after the snapshot widens to more
+ * than the snapshot (an equality reader misses, a > reader fires, a <=
+ * reader proceeds) -- the same answer the 64-bit form gives. An untouched
+ * granule may drift as epochs pass, which only manufactures a harmless
+ * miss. Residual wrap risks, plainly: (a) between a writer's wrap of the
+ * low word and its epoch bump, a racing reader can pair the new low word
+ * with the old epoch and lag one epoch -- the stale-granule race above,
+ * self-correcting at the next read; (b) a granule stamped by a writer
+ * racing just ahead of a pair read is understated by one epoch until the
+ * next read (epoch 0 excepted, where widening is the identity) -- again
+ * an in-flight write lagging, never a false equality once the serial has
+ * settled; (c) the widened space itself wraps after 2^64 writes, which
+ * no run reaches. At ~130k stores a frame and 10 frames a second the low
+ * word wraps in about 55 minutes (fast_memory.md 4), so (a) and (b) are
+ * the price; both fail toward a spurious revalidation, not stale data,
+ * outside the documented concurrent-write lag. */
 enum { WRITE_GRANULE_SHIFT = 8, WRITE_GRANULE = 1 << WRITE_GRANULE_SHIFT };
 /* 8 is also what psp_mem_stamp_write (mem.h) shifts the offset by: it indexes
  * these same tables. */
@@ -173,7 +216,71 @@ static uint64_t *backing_piece(uint32_t a, uint32_t *off, uint64_t *stop) {
     return NULL;
 }
 
+/* PSPRECOMP_MEM_SERIAL32=1 (the write-generations comment above): take the
+ * serial as a 32-bit counter with an epoch in the high word of
+ * psp_mem_write_stamp -- every host targeted is little-endian, so the low
+ * word is *(uint32_t *)&psp_mem_write_stamp and the epoch the next word --
+ * and store only the low 32 bits in the granule tables, widening per read.
+ * Read once, at the first stamp or serial read (psp_mem_init reaches both
+ * before any access), and latched into the windows by update_windows,
+ * whose serial32 field is what an inline phase reads; named in every run
+ * like window64's line, so a log says which form it ran. Unset, empty or 0
+ * keeps the 64-bit atomic serial: the same increments, the same stamps. */
+static int g_serial32, g_serial32_read;
+static void serial32_from_env(void) {
+    if (g_serial32_read) return;
+    g_serial32_read = 1;
+    const char *e = getenv("PSPRECOMP_MEM_SERIAL32");
+    g_serial32 = e && *e && *e != '0';
+    fprintf(stderr, "psprecomp: mem write serial: %s\n",
+            g_serial32 ? "32-bit, widened per read (PSPRECOMP_MEM_SERIAL32)"
+                       : "64-bit atomic (default)");
+}
+
+/* The 32-bit serial widened whole, epoch and low word read as one pair: the
+ * epoch is loaded either side of the low word and the pair retried while it
+ * moves (a seqlock read of the pair; writers bump the epoch only at a wrap,
+ * so the retry is the wrap's own race window). The low word is also
+ * returned for the widening in newest_in. A low word of 0 -- the instant
+ * between a wrap's add and the skip-zero add -- widens to epoch<<32; no
+ * granule ever stores 0 for a write, so no snapshot can equal it wrongly. */
+static uint64_t serial32_now(uint32_t *lo_out) {
+    uint32_t *const lo = (uint32_t *)(void *)&psp_mem_write_stamp;
+    uint32_t epoch, low;
+    do {
+        epoch = __atomic_load_n(lo + 1, __ATOMIC_RELAXED);
+        low = __atomic_load_n(lo, __ATOMIC_RELAXED);
+    } while (__atomic_load_n(lo + 1, __ATOMIC_RELAXED) != epoch);
+    if (lo_out) *lo_out = low;
+    return ((uint64_t)epoch << 32) | low;
+}
+
+/* One stored low word widened against the current pair: the newest
+ * epoch<<32|stored that is not past now (epoch 0 is the identity, which
+ * also covers a granule a racing writer stamped just ahead of the pair
+ * read). Pristine memory stores 0 and stays 0. */
+static uint64_t serial32_widen(uint32_t stored, uint32_t epoch, uint32_t lo) {
+    if (!stored || !epoch) return stored;
+    if (stored > lo) epoch--;
+    return ((uint64_t)epoch << 32) | stored;
+}
+
 static uint64_t next_stamp(void) {
+    serial32_from_env();
+    if (g_serial32) {
+        /* One 32-bit atomic add on the low word (psp_mem_stamp_write's
+         * twin in mem.h); the writer whose add wraps it to 0 bumps the
+         * epoch, then takes the next low word -- 0 is the pristine
+         * generation, as below. The stamp returned is the low word only:
+         * granules store no epoch, their readers widen per read. */
+        uint32_t *const lo = (uint32_t *)(void *)&psp_mem_write_stamp;
+        uint32_t stamp32 = __atomic_add_fetch(lo, 1, __ATOMIC_RELAXED);
+        if (!stamp32) {
+            __atomic_add_fetch(lo + 1, 1, __ATOMIC_RELAXED);
+            stamp32 = __atomic_add_fetch(lo, 1, __ATOMIC_RELAXED);
+        }
+        return stamp32;
+    }
     /* Atomic, not a plain ++: the GE walker on CPU1 may take a generation at
      * the same time as this thread (see the block comment above). */
     uint64_t stamp = __atomic_add_fetch(&psp_mem_write_stamp, 1, __ATOMIC_RELAXED);
@@ -185,17 +292,30 @@ static uint64_t next_stamp(void) {
     return stamp;
 }
 
-/* The newest generation among the granules of size bytes at off in table. */
+/* The newest generation among the granules of size bytes at off in table.
+ * With the 32-bit serial the entries hold low words only, widened here
+ * against one pair read for the whole range, then maximised as widened
+ * values -- the maximisation the 64-bit form does on the stored values. */
 static uint64_t newest_in(const uint64_t *table, uint32_t off, uint64_t size) {
     const uint32_t first = off >> WRITE_GRANULE_SHIFT;
     const uint32_t last = (uint32_t)(((uint64_t)off + size - 1u) >> WRITE_GRANULE_SHIFT);
     uint64_t newest = 0;
+    if (g_serial32) {
+        uint32_t lo;
+        const uint32_t epoch = (uint32_t)(serial32_now(&lo) >> 32);
+        for (uint32_t i = first; i <= last; i++) {
+            const uint64_t w = serial32_widen((uint32_t)table[i], epoch, lo);
+            if (w > newest) newest = w;
+        }
+        return newest;
+    }
     for (uint32_t i = first; i <= last; i++)
         if (table[i] > newest) newest = table[i];
     return newest;
 }
 
-/* Every granule of size bytes at off in table, given one generation. */
+/* Every granule of size bytes at off in table, given one generation (in
+ * the 32-bit form, its low word: next_stamp returns exactly that). */
 static void stamp_in(uint64_t *table, uint32_t off, uint64_t size, uint64_t stamp) {
     const uint32_t first = off >> WRITE_GRANULE_SHIFT;
     const uint32_t last = (uint32_t)(((uint64_t)off + size - 1u) >> WRITE_GRANULE_SHIFT);
@@ -236,6 +356,8 @@ static MEM_NOINLINE uint64_t walk_range(uint32_t addr, uint32_t size, int mark) 
 }
 
 uint64_t psp_mem_write_serial(void) {
+    serial32_from_env();
+    if (g_serial32) return serial32_now(NULL);   /* the widened pair, whole */
     /* One atomic load: on the A9 a plain 64-bit read is two, and a caller may
      * record this serial (gxm.c's import does) and compare later generations
      * against it -- a torn value could be ahead of every write. */
@@ -243,6 +365,7 @@ uint64_t psp_mem_write_serial(void) {
 }
 
 uint64_t psp_mem_range_generation(uint32_t addr, uint32_t size) {
+    serial32_from_env();
     if (!size) return 0;
     uint32_t off = 0;
     uint64_t *table = write_table(addr, size, &off);
@@ -459,8 +582,10 @@ static uint32_t store_span(uint32_t base, uint32_t span) {
  * never overlap. */
 static void update_windows(void) {
     window64_from_env();   /* once; the first call is psp_mem_init's */
+    serial32_from_env();
     psp_mem_window *module = &psp_mem_module_window, *ram = &psp_mem_ram_window;
     module->window64 = ram->window64 = (uint32_t)g_window64;
+    module->serial32 = ram->serial32 = (uint32_t)g_serial32;
     module->host = g_module;
     module->written = g_module_write;
     module->base = g_module_base;
@@ -817,7 +942,7 @@ MEM_NOINLINE void psp_write_f32_slow(uint32_t addr, float  val) { WRITE_BODY(flo
  * window: one new generation on the granules it touches (at most two, as
  * size <= 256). The inline store (mem.h) runs the same helper. */
 static inline void stamp(uint64_t *written, uint32_t off, uint32_t size) {
-    psp_mem_stamp_write(written, off, size, &psp_mem_write_stamp);
+    psp_mem_stamp_write(written, off, size, &psp_mem_write_stamp, g_serial32);
 }
 
 /* PSPRECOMP_COUNT_MEM (a build option): how many loads and stores of the game and
