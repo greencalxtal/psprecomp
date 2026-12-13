@@ -232,7 +232,13 @@ typedef struct {
     uint8_t  *host;         /* the backing byte of guest address `base` */
     uint64_t *written;      /* write generations, granule 0 at `base` */
     uint32_t  base;         /* masked guest address */
-    uint32_t  load_span;    /* bytes from base a load may reach here; 0 for none */
+    /* The accessor spans, already reduced: the true span less 3, or 0 when
+     * the true span is <= 3 (mem.c's update_windows). A start offset below
+     * the span therefore fits a whole access of at most 4 bytes -- every
+     * accessor access is that wide, psp_read64/write64 included, as two
+     * 32-bit ones -- and a start in the last 3 bytes misses both spans and
+     * goes to the slow half, which answers it correctly. */
+    uint32_t  load_span;    /* reduced span a load may start in; 0 for none */
     uint32_t  store_span;   /* the same for a store */
 } psp_mem_window;
 
@@ -263,14 +269,18 @@ static inline void psp_mem_stamp_write(uint64_t *written, uint32_t off, uint32_t
     if (last != first) written[last] = generation;
 }
 
-/* The window holding all `size` bytes at masked address `a` for a load
- * (store 0) or a store (store 1), or NULL. RAM is checked first: it holds the
- * stacks. mem.c answers from it and so does the inline path. */
-static inline const psp_mem_window *psp_mem_window_at(uint32_t a, uint32_t size, int store) {
+/* The window holding masked address `a` for a load (store 0) or a store
+ * (store 1), or NULL. RAM is checked first: it holds the stacks. mem.c
+ * answers from it and so does the inline path. No size: the spans are
+ * pre-reduced by 3 (see psp_mem_window), so the two-sided test is the one
+ * 32-bit unsigned compare `a - base < span`, no 64-bit arithmetic and no
+ * per-access add. An access starting in a window's last 3 bytes misses
+ * here and the slow half answers it. */
+static inline const psp_mem_window *psp_mem_window_at(uint32_t a, int store) {
     const psp_mem_window *w = &psp_mem_ram_window;
-    if ((uint64_t)(a - w->base) + size <= (store ? w->store_span : w->load_span)) return w;
+    if (a - w->base < (store ? w->store_span : w->load_span)) return w;
     w = &psp_mem_module_window;
-    if ((uint64_t)(a - w->base) + size <= (store ? w->store_span : w->load_span)) return w;
+    if (a - w->base < (store ? w->store_span : w->load_span)) return w;
     return NULL;
 }
 #endif
@@ -304,7 +314,7 @@ extern uint64_t psp_mem_count[2][3];
     static inline TYPE fn##_inline(uint32_t addr) {                                \
         PSP_MEM_AB_READ(fn, addr);                                                 \
         const uint32_t a = addr & PSP_ADDR_MASK;                                    \
-        const psp_mem_window *w = psp_mem_window_at(a, (uint32_t)sizeof(TYPE), 0);  \
+        const psp_mem_window *w = psp_mem_window_at(a, 0);                          \
         PSP_MEM_COUNT(0, w);                                                       \
         if (!w) return slow(addr);                                                  \
         TYPE v;                                                                    \
@@ -315,7 +325,7 @@ extern uint64_t psp_mem_count[2][3];
     static inline void fn##_inline(uint32_t addr, TYPE val) {                      \
         PSP_MEM_AB_WRITE(fn, addr, val);                                            \
         const uint32_t a = addr & PSP_ADDR_MASK;                                    \
-        const psp_mem_window *w = psp_mem_window_at(a, (uint32_t)sizeof(TYPE), 1);  \
+        const psp_mem_window *w = psp_mem_window_at(a, 1);                          \
         PSP_MEM_COUNT(1, w);                                                       \
         if (!w) { slow(addr, val); return; }                                        \
         const uint32_t off = a - w->base;                                           \

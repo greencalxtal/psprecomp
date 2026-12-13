@@ -369,17 +369,26 @@ static void note_write_val(uint32_t addr, uint32_t width, uint32_t val) {
  * type and these two objects are psp_mem_window and its externs in mem.h:
  * an inline build reads them from the caller's code. */
 
+/* The span the accessors test against: the true span less 3, guarded, so a
+ * start offset below it fits a whole access of at most 4 bytes and
+ * psp_mem_window_at is one 32-bit compare (mem.h). A true span of 3 or less
+ * reduces to 0: nothing takes the fast path, the slow half answers. */
+static uint32_t accessor_span(uint32_t span) {
+    return span > 3 ? span - 3 : 0;
+}
+
 /* A store a window may take: none while the watch is set, since
  * note_write_val must see every one, and none in a window the write observer
  * could be told about. The observer is called when a < hi && a + size > lo,
- * which no store inside w can satisfy if w starts at or above hi or ends at
- * or below lo. */
-static uint32_t store_span(const psp_mem_window *w) {
+ * which no store inside the window can satisfy if it starts at or above hi
+ * or ends at or below lo. That end is the TRUE span's, so the overlap test
+ * runs on it here, before the reduction the windows store. */
+static uint32_t store_span(uint32_t base, uint32_t span) {
     if (g_wwatch) return 0;
-    if (g_write_observer && w->base < g_write_watch_hi &&
-        (uint64_t)w->base + w->load_span > g_write_watch_lo)
+    if (g_write_observer && base < g_write_watch_hi &&
+        (uint64_t)base + span > g_write_watch_lo)
         return 0;
-    return w->load_span;
+    return accessor_span(span);
 }
 
 /* Bring the windows up to date after the backing, the module image, the
@@ -393,15 +402,19 @@ static void update_windows(void) {
     module->host = g_module;
     module->written = g_module_write;
     module->base = g_module_base;
-    module->load_span = g_module && g_module_write ? g_module_size : 0;
+    const uint32_t module_span = g_module && g_module_write ? g_module_size : 0;
     ram->host = psp_mem.ram;
     ram->written = g_ram_write;
     ram->base = PSP_RAM_BASE;
-    ram->load_span = !psp_mem.ram ? 0
+    const uint32_t ram_span = !psp_mem.ram ? 0
                    : !g_module_in_ram ? PSP_RAM_SIZE
                    : g_module_base > PSP_RAM_BASE ? g_module_base - PSP_RAM_BASE : 0;
-    module->store_span = store_span(module);
-    ram->store_span = store_span(ram);
+    /* The windows hold the reduced spans (accessor_span); the observer
+     * overlap in store_span still tests the true ones above. */
+    module->load_span = accessor_span(module_span);
+    ram->load_span = accessor_span(ram_span);
+    module->store_span = store_span(module->base, module_span);
+    ram->store_span = store_span(ram->base, ram_span);
 }
 
 /* A census, because "few enough to simply print" stopped being true.
@@ -731,9 +744,9 @@ MEM_NOINLINE void psp_write16_slow(uint32_t addr, uint16_t val) { WRITE_BODY(uin
 MEM_NOINLINE void psp_write32_slow(uint32_t addr, uint32_t val) { WRITE_BODY(uint32_t) }
 MEM_NOINLINE void psp_write_f32_slow(uint32_t addr, float  val) { WRITE_BODY(float)    }
 
-/* The window holding all `size` bytes at masked address `a` for a load
- * (store 0) or a store (store 1), or NULL. psp_mem_window_at (mem.h) is the
- * same check for the inline path; this file uses that one too. */
+/* The window holding masked address `a` for a load (store 0) or a store
+ * (store 1), or NULL. psp_mem_window_at (mem.h) is the same check for the
+ * inline path; this file uses that one too. */
 
 /* What psp_mem_mark_write does for a store of `size` bytes at `off` in a
  * window: one new generation on the granules it touches (at most two, as
@@ -790,7 +803,7 @@ void psp_mem_count_report(FILE *out, uint64_t frames) {
  * otherwise copy these into every load and store again. */
 #define FAST_READ(TYPE, slow)                                                 \
     const uint32_t a = addr & PSP_ADDR_MASK;                                  \
-    const psp_mem_window *w = psp_mem_window_at(a, (uint32_t)sizeof(TYPE), 0); \
+    const psp_mem_window *w = psp_mem_window_at(a, 0);                            \
     COUNT_MEM(0, w);                                                          \
     if (!w) return slow(addr);                                                \
     TYPE v;                                                                   \
@@ -801,7 +814,7 @@ void psp_mem_count_report(FILE *out, uint64_t frames) {
  * but nothing tells the compiler so. */
 #define FAST_WRITE(TYPE, slow)                                                \
     const uint32_t a = addr & PSP_ADDR_MASK;                                  \
-    const psp_mem_window *w = psp_mem_window_at(a, (uint32_t)sizeof(TYPE), 1); \
+    const psp_mem_window *w = psp_mem_window_at(a, 1);                            \
     COUNT_MEM(1, w);                                                          \
     if (!w) { slow(addr, val); return; }                                      \
     const uint32_t off = a - w->base;                                         \
