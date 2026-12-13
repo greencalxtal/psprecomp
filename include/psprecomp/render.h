@@ -476,6 +476,18 @@ uint32_t psp_draw_stream_frame(psp_draw_stream *s);
  * (step 5); nothing calls this yet. */
 void     psp_draw_stream_state_keep(psp_draw_stream *s);
 
+/* The one stream instance both sides share (S3 V1 steps 5-6): the guest's
+ * list build appends through it (recomp/src/mgp_clip.c) and the GE walker
+ * consumes from it (src/hle/ge.c). The S3d primitives above are pure ring
+ * operations and carry no instance, so the instance lives with the walker
+ * and is handed out here. Answers NULL when the stream is off
+ * (PSPRECOMP_DRAW_STREAM unset/0) or its ring could not be made: the caller
+ * then writes the list words it would have written anyway. Added for S3
+ * step 5 because mgp_clip.c is in the game tree and cannot reach a static
+ * in ge.c; when on, ge.c also registers the stream in the save state
+ * (psp_draw_stream_state_keep, from ge_keep). */
+psp_draw_stream *psp_draw_stream_global(void);
+
 typedef struct {
     const char *name;
 

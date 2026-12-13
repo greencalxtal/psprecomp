@@ -186,6 +186,14 @@ static int fx16_sat(float f) {
 #define GE_FINISH       0x0F
 #define GE_BASE         0x10
 #define GE_VTYPE        0x12
+/* S3 V1 (docs/render_path_s3.md 3.1): the host-only marker the 0x86590 cluster
+ * leaves in the list where a PRIM word stood, and nothing else ever emits.
+ * 0x0D is a gap in the GE command map above (no command of that number is
+ * decoded here: it fell to the unknown-command default). The argument is
+ * the low 24 bits of the draw record's sequence number, so the walker can
+ * tell the record it wants from a stale one left by an abandoned list.
+ * Only consumed behind PSPRECOMP_DRAW_STREAM=1 (see ge_draw_stream_ensure). */
+#define GE_DRAW_STREAM_MARKER 0x0D
 #define GE_OFFSET_ADDR  0x13
 #define GE_ORIGIN_ADDR  0x14
 /* Texture state. The command numbers here and above are PSPSDK's, from
@@ -1216,6 +1224,14 @@ int psp_ge_park(void) {
     return 1;
 }
 
+/* The draw stream's instance and counters (made and used below, dropped
+ * by the reset). Declared here so the reset can reach them. */
+static psp_draw_stream g_draw_stream;
+static psp_draw_record *g_draw_ring;
+static int g_draw_stream_on = -1;      /* -1: env not read yet */
+static int g_draw_stream_ready;
+static uint64_t g_ds_consumed, g_ds_empty, g_ds_stale, g_ds_bad, g_ds_noflag_marker;
+
 void psp_ge_reset(void) {
     ge_enter();
     /* A walker stays, parked between requests: it keeps nothing of the
@@ -1250,11 +1266,65 @@ void psp_ge_reset(void) {
     g_tex_skips = g_pix_skips = g_tex_pushes = g_pix_pushes = 0;
     memset(&g_tl, 0, sizeof g_tl);
     memset(g_ge_cmd, 0, sizeof g_ge_cmd);
+    /* A reset abandons every walk, so records no marker will consume are
+     * dropped and counted here rather than drawn into the next run. */
+    if (g_draw_stream_ready) psp_draw_stream_frame(&g_draw_stream);
+    g_ds_consumed = g_ds_empty = g_ds_stale = g_ds_bad = g_ds_noflag_marker = 0;
     g_bone16_ok = 0;
     g_xf_gen++; g_xs_gen++; g_tex_gen++; g_pix_gen++;
     memset(&g_light_eye_from, 0, sizeof g_light_eye_from);
     g_next_id = g_head_id = 0x00080000u;
     ge_leave();
+}
+
+/* ---- the draw stream (S3 V1 steps 5-6, default off) -----------------------
+ *
+ * PSPRECOMP_DRAW_STREAM=1 (walker) together with PW_DRAW_STREAM=1 (the
+ * 0x86590 cluster in recomp/src/mgp_clip.c): the cluster appends one
+ * psp_draw_record per PRIM word it replaces and leaves the marker above at
+ * that word's place; every state command stays in the list in program
+ * order. At the marker this walker takes the record the marker names and
+ * runs it through run_prim -- the same draw_prim, transform-state build
+ * and backend calls a PRIM word gets, with the vertex address and type the
+ * record carries set first, exactly as the VADDR/VTYPE words it replaces
+ * set them. A record the stream does not have is logged and its draw is
+ * skipped, never drawn from another record; a stale record (an abandoned
+ * list left records no marker consumed) is dropped until the named one.
+ *
+ * The instance is made lazily on first use and registered in the save
+ * state from ge_keep (risk R2 of docs/render_path_s3.md section 5): the
+ * ring and its head/tail are kept whole, so a state taken between an
+ * append and the marker that consumes it restores the pair together. The
+ * flags must match across a save and its load; with them off nothing is
+ * allocated or registered and every behaviour above is today's. */
+static int ge_draw_stream_env(void) {
+    if (g_draw_stream_on < 0) {
+        const char *e = getenv("PSPRECOMP_DRAW_STREAM");
+        g_draw_stream_on = e && *e && *e != '0';
+    }
+    return g_draw_stream_on;
+}
+
+static int ge_draw_stream_ensure(void) {
+    if (!ge_draw_stream_env()) return 0;
+    if (g_draw_stream_ready) return 1;
+    enum { DS_CAPACITY = 1 << 16 };
+    g_draw_ring = calloc(DS_CAPACITY, sizeof *g_draw_ring);
+    if (!g_draw_ring || psp_draw_stream_init(&g_draw_stream, g_draw_ring, DS_CAPACITY) != 0) {
+        fprintf(stderr, "GE draw stream: PSPRECOMP_DRAW_STREAM=1 but the ring could not be made; staying off\n");
+        free(g_draw_ring);
+        g_draw_ring = NULL;
+        g_draw_stream_on = 0;
+        return 0;
+    }
+    psp_draw_stream_state_keep(&g_draw_stream);
+    g_draw_stream_ready = 1;
+    fprintf(stderr, "GE draw stream: on (%d records, kept in the save state)\n", DS_CAPACITY);
+    return 1;
+}
+
+psp_draw_stream *psp_draw_stream_global(void) {
+    return ge_draw_stream_ensure() ? &g_draw_stream : NULL;
 }
 
 static void ge_walker_from_env(void);
@@ -1529,6 +1599,12 @@ void psp_ge_dump_stats(FILE *out) {
     if (g_ge.unknown)
         fprintf(out, "    %llu commands not individually decoded\n",
                 (unsigned long long)g_ge.unknown);
+    if (g_ds_consumed || g_ds_empty || g_ds_stale || g_ds_bad || g_ds_noflag_marker)
+        fprintf(out, "    draw stream: %llu consumed, %llu empty at a marker, "
+                     "%llu stale dropped, %llu invalid, %llu markers with the flag off\n",
+                (unsigned long long)g_ds_consumed, (unsigned long long)g_ds_empty,
+                (unsigned long long)g_ds_stale, (unsigned long long)g_ds_bad,
+                (unsigned long long)g_ds_noflag_marker);
     fprintf(out, "    pixels written: %llu (%llu textured, %llu flat)\n",
             (unsigned long long)psp_render_pixels(),
             (unsigned long long)psp_render_textured_pixels(),
@@ -6824,6 +6900,64 @@ static void run_prim(uint32_t arg) {
     if (g_prof_on > 0) g_prof_m[PROF_AFTER] += ge_prof_now() - _a0;
 }
 
+/* A draw-stream marker (GE_DRAW_STREAM_MARKER): the record it names, drawn
+ * as the PRIM it replaces. Everything the PRIM would have set from the
+ * list -- the vertex type and address -- the record carries, and
+ * run_prim then advances the vertex pointer past the draw exactly as a
+ * PRIM does, so the walk state afterwards is the state a PRIM leaves. The
+ * producer cannot know the walker's lighting, colour or texture-size
+ * choices when it appends (the state commands that decide them are still
+ * in the list ahead of the marker), so those record fields are stamped
+ * here, at consume time, into the local copy; draw_prim itself recomputes
+ * them from the same state as it does for a PRIM. */
+static void run_prim_record(uint32_t arg) {
+    if (!ge_draw_stream_ensure()) {
+        if (g_ds_noflag_marker++ < 16)
+            fprintf(stderr, "GE draw stream: marker 0x%06X reached with PSPRECOMP_DRAW_STREAM off; "
+                            "draw skipped (the cluster's PW_DRAW_STREAM and this flag must match)\n", arg);
+        return;
+    }
+    psp_draw_record r;
+    int got = 0;
+    while (psp_draw_stream_consume(&g_draw_stream, &r)) {
+        if ((r.seq & 0xFFFFFFu) == (arg & 0xFFFFFFu)) { got = 1; break; }
+        if (g_ds_stale++ < 16)
+            fprintf(stderr, "GE draw stream: dropping stale record seq %u at marker 0x%06X\n", r.seq, arg);
+    }
+    if (!got) {
+        if (g_ds_empty++ < 16 || g_ds_empty % 10000 == 0)
+            fprintf(stderr, "GE draw stream: marker 0x%06X with an empty stream; draw skipped\n", arg);
+        return;
+    }
+    g_ds_consumed++;
+    ge_vlayout vl;
+    if (r.prim > 6 || !r.count || !r.vaddr || !vertex_layout(r.vtype, &vl)) {
+        if (g_ds_bad++ < 16)
+            fprintf(stderr, "GE draw stream: invalid record seq %u (prim %u count %u vaddr 0x%08X vtype 0x%06X); draw skipped\n",
+                    r.seq, r.prim, r.count, r.vaddr, r.vtype);
+        return;
+    }
+    r.stride = vl.stride; r.pos_off = vl.pos_off; r.tex_off = vl.tex_off;
+    r.col_off = vl.col_off; r.norm_off = vl.norm_off; r.w_fmt = vl.w_fmt;
+    r.w_n = vl.w_n; r.set_stride = vl.set_stride; r.morph_n = vl.morph_n;
+    r.xs_gen = g_xs_gen;
+    r.colour = current_colour();
+    r.tex_w = g_ge.tex_w; r.tex_h = g_ge.tex_h;
+    r.tex_scale_u = g_ge.tex_scale_u; r.tex_offset_u = g_ge.tex_offset_u;
+    r.tex_scale_v = g_ge.tex_scale_v; r.tex_offset_v = g_ge.tex_offset_v;
+    r.want_normal = (g_tl.lighting && any_light_enabled()) || g_tl.tex_map_mode == PSP_TEXMAP_SHADE;
+    const psp_render_backend *be = psp_render_current();
+    r.plain = (be->model_caps & PSP_MODEL_PLAIN) ? 1 : 0;
+    /* The optional backend hook (render.h): NULL on every backend today,
+     * so the record goes through run_prim/draw_prim as a PRIM would. A
+     * backend that took it would answer here; named so a future backend
+     * finds the place without re-reading this handler. */
+    g_ge.vaddr = r.vaddr;
+    g_ge.vtype = r.vtype;
+    g_ge.iaddr = r.iaddr;
+    run_prim(((r.prim & 7) << 16) | (r.count & 0xFFFF));
+}
+
 /* BEZIER or SPLINE. Answers 0 when the patch hangs the GE (g_ge_hang). */
 static int run_patch(uint32_t cmd, uint32_t arg) {
     g_ge.prims[3]++;
@@ -6998,6 +7132,9 @@ static void run_list_body(ge_queue *q) {
             break;
         case GE_PRIM:
             run_prim(arg);
+            break;
+        case GE_DRAW_STREAM_MARKER:
+            run_prim_record(arg);
             break;
         case GE_BEZIER:
         case GE_SPLINE:
@@ -7895,6 +8032,10 @@ static void ge_keep(void) {
     PSP_STATE_KEEP(g_ge_cmd);
     PSP_STATE_KEEP(g_imm);
     PSP_STATE_KEEP(g_ge_owner);
+    /* R2: the draw stream (when on) is part of the save state, registered
+     * here with the rest of the GE's kept state; ge_draw_stream_ensure is
+     * a no-op when the flag is off, so today's state is unchanged. */
+    ge_draw_stream_ensure();
     psp_state_register(&part);
 }
 
