@@ -402,10 +402,37 @@ static void note_read_val(uint32_t addr, uint32_t width, uint32_t val) {
  * type and these two objects are psp_mem_window and its externs in mem.h:
  * an inline build reads them from the caller's code. */
 
-/* The span the accessors test against: the true span less 3, guarded, so a
- * start offset below it fits a whole access of at most 4 bytes and
- * psp_mem_window_at is one 32-bit compare (mem.h). A true span of 3 or less
- * reduces to 0: nothing takes the fast path, the slow half answers. */
+/* PSPRECOMP_MEM_WINDOW64=1 (T46): run the window test as it was before S2
+ * step 3.0 -- true spans, and the 64-bit size-aware compare
+ * (uint64_t)(a - base) + size <= span (mem.h) -- instead of the default
+ * reduced spans and the one 32-bit compare. Step 3.0's merged build paired
+ * +3.6 ms a heavy frame against the old form on the console (exp 0052)
+ * while the bench numbers favour the new compare, so the compare alone
+ * needs a same-binary A/B to separate it from the layout/LTO change it
+ * landed with. Read once, at the first update_windows -- which
+ * psp_mem_init reaches before any access -- and latched into both windows
+ * (their window64 field) at every update_windows from then on: that is
+ * the state the inline accessors read, in this binary and, on the Vita,
+ * in a phase reading the windows through pw_api's pointers. Unset, empty
+ * or 0 keeps the current form: same spans, same fast/slow classification
+ * at every address. */
+static int g_window64, g_window64_read;
+static void window64_from_env(void) {
+    if (g_window64_read) return;
+    g_window64_read = 1;
+    const char *e = getenv("PSPRECOMP_MEM_WINDOW64");
+    g_window64 = e && *e && *e != '0';
+    fprintf(stderr, "psprecomp: mem window compare: %s\n",
+            g_window64 ? "64-bit, true spans (PSPRECOMP_MEM_WINDOW64)"
+                       : "32-bit, reduced spans (default)");
+}
+
+/* The span the accessors test against in the default form: the true span
+ * less 3, guarded, so a start offset below it fits a whole access of at
+ * most 4 bytes and psp_mem_window_at is one 32-bit compare (mem.h). A true
+ * span of 3 or less reduces to 0: nothing takes the fast path, the slow
+ * half answers. With PSPRECOMP_MEM_WINDOW64 the true span is kept
+ * instead, for the 64-bit compare. */
 static uint32_t accessor_span(uint32_t span) {
     return span > 3 ? span - 3 : 0;
 }
@@ -421,7 +448,7 @@ static uint32_t store_span(uint32_t base, uint32_t span) {
     if (g_write_observer && base < g_write_watch_hi &&
         (uint64_t)base + span > g_write_watch_lo)
         return 0;
-    return accessor_span(span);
+    return g_window64 ? span : accessor_span(span);
 }
 
 /* Bring the windows up to date after the backing, the module image, the
@@ -431,7 +458,9 @@ static uint32_t store_span(uint32_t base, uint32_t span) {
  * address psp_mem_ptr would give to the other backing, and the two windows
  * never overlap. */
 static void update_windows(void) {
+    window64_from_env();   /* once; the first call is psp_mem_init's */
     psp_mem_window *module = &psp_mem_module_window, *ram = &psp_mem_ram_window;
+    module->window64 = ram->window64 = (uint32_t)g_window64;
     module->host = g_module;
     module->written = g_module_write;
     module->base = g_module_base;
@@ -442,10 +471,11 @@ static void update_windows(void) {
     const uint32_t ram_span = !psp_mem.ram ? 0
                    : !g_module_in_ram ? PSP_RAM_SIZE
                    : g_module_base > PSP_RAM_BASE ? g_module_base - PSP_RAM_BASE : 0;
-    /* The windows hold the reduced spans (accessor_span); the observer
-     * overlap in store_span still tests the true ones above. */
-    module->load_span = g_rwatch ? 0 : accessor_span(module_span);
-    ram->load_span = g_rwatch ? 0 : accessor_span(ram_span);
+    /* The windows hold the reduced spans (accessor_span), or the true
+     * ones with PSPRECOMP_MEM_WINDOW64; the observer overlap in store_span
+     * still tests the true ones above. */
+    module->load_span = g_rwatch ? 0 : g_window64 ? module_span : accessor_span(module_span);
+    ram->load_span = g_rwatch ? 0 : g_window64 ? ram_span : accessor_span(ram_span);
     module->store_span = store_span(module->base, module_span);
     ram->store_span = store_span(ram->base, ram_span);
 }
@@ -838,7 +868,7 @@ void psp_mem_count_report(FILE *out, uint64_t frames) {
  * otherwise copy these into every load and store again. */
 #define FAST_READ(TYPE, slow)                                                 \
     const uint32_t a = addr & PSP_ADDR_MASK;                                  \
-    const psp_mem_window *w = psp_mem_window_at(a, 0);                            \
+    const psp_mem_window *w = psp_mem_window_at(a, (uint32_t)sizeof(TYPE), 0);  \
     COUNT_MEM(0, w);                                                          \
     if (!w) return slow(addr);                                                \
     TYPE v;                                                                   \
@@ -849,7 +879,7 @@ void psp_mem_count_report(FILE *out, uint64_t frames) {
  * but nothing tells the compiler so. */
 #define FAST_WRITE(TYPE, slow)                                                \
     const uint32_t a = addr & PSP_ADDR_MASK;                                  \
-    const psp_mem_window *w = psp_mem_window_at(a, 1);                            \
+    const psp_mem_window *w = psp_mem_window_at(a, (uint32_t)sizeof(TYPE), 1);  \
     COUNT_MEM(1, w);                                                          \
     if (!w) { slow(addr, val); return; }                                      \
     const uint32_t off = a - w->base;                                         \

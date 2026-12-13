@@ -237,14 +237,27 @@ typedef struct {
     uint8_t  *host;         /* the backing byte of guest address `base` */
     uint64_t *written;      /* write generations, granule 0 at `base` */
     uint32_t  base;         /* masked guest address */
-    /* The accessor spans, already reduced: the true span less 3, or 0 when
-     * the true span is <= 3 (mem.c's update_windows). A start offset below
-     * the span therefore fits a whole access of at most 4 bytes -- every
-     * accessor access is that wide, psp_read64/write64 included, as two
-     * 32-bit ones -- and a start in the last 3 bytes misses both spans and
-     * goes to the slow half, which answers it correctly. */
-    uint32_t  load_span;    /* reduced span a load may start in; 0 for none */
+    /* The accessor spans. In the default form they are already reduced:
+     * the true span less 3, or 0 when the true span is <= 3 (mem.c's
+     * update_windows). A start offset below the span therefore fits a
+     * whole access of at most 4 bytes -- every accessor access is that
+     * wide, psp_read64/write64 included, as two 32-bit ones -- and a start
+     * in the last 3 bytes misses both spans and goes to the slow half,
+     * which answers it correctly. With window64 set they are the true
+     * spans instead, and psp_mem_window_at tests offset + size <= span in
+     * 64 bits, as before S2 step 3.0 (see window64 below). */
+    uint32_t  load_span;    /* span a load may start in; 0 for none */
     uint32_t  store_span;   /* the same for a store */
+    /* Which test psp_mem_window_at runs. Latched into both windows by
+     * mem.c's update_windows from PSPRECOMP_MEM_WINDOW64, read once there:
+     * 0 (the default) is the reduced-span 32-bit compare above, 1 is the
+     * pre-S2-step-3.0 true-span 64-bit compare. It lives in the windows,
+     * not in a separate switch variable, because a Vita phase inlines the
+     * accessors and reads these windows through the pointers pw_api hands
+     * it (src/vita/stage_start.c); it cannot import another data symbol
+     * without new pw_api plumbing, but the windows it already reads carry
+     * the choice. T46: both forms in one binary, paired in one run. */
+    uint32_t  window64;
 } psp_mem_window;
 
 extern psp_mem_window psp_mem_ram_window, psp_mem_module_window;
@@ -274,18 +287,29 @@ static inline void psp_mem_stamp_write(uint64_t *written, uint32_t off, uint32_t
     if (last != first) written[last] = generation;
 }
 
-/* The window holding masked address `a` for a load (store 0) or a store
- * (store 1), or NULL. RAM is checked first: it holds the stacks. mem.c
- * answers from it and so does the inline path. No size: the spans are
- * pre-reduced by 3 (see psp_mem_window), so the two-sided test is the one
- * 32-bit unsigned compare `a - base < span`, no 64-bit arithmetic and no
- * per-access add. An access starting in a window's last 3 bytes misses
- * here and the slow half answers it. */
-static inline const psp_mem_window *psp_mem_window_at(uint32_t a, int store) {
+/* The window holding all `size` bytes at masked address `a` for a load
+ * (store 0) or a store (store 1), or NULL. RAM is checked first: it holds
+ * the stacks. mem.c answers from it and so does the inline path.
+ *
+ * Default (window64 0): the spans are pre-reduced by 3 (see
+ * psp_mem_window), so the two-sided test is the one 32-bit unsigned
+ * compare `a - base < span`, no 64-bit arithmetic and no per-access add,
+ * and `size` is not consulted -- every accessor access is at most 4
+ * bytes, which the reduction already accounts for. An access starting in
+ * a window's last 3 bytes misses here and the slow half answers it.
+ *
+ * PSPRECOMP_MEM_WINDOW64=1 (window64 1, a T46 A/B switch latched by
+ * mem.c): the pre-S2-step-3.0 form -- true spans and the 64-bit,
+ * size-aware `(uint64_t)(a - base) + size <= span`. Both forms classify
+ * every in-window access the same way except in a window's last 3 bytes;
+ * the slow half answers those either way. */
+static inline const psp_mem_window *psp_mem_window_at(uint32_t a, uint32_t size, int store) {
     const psp_mem_window *w = &psp_mem_ram_window;
-    if (a - w->base < (store ? w->store_span : w->load_span)) return w;
+    if (w->window64 ? (uint64_t)(a - w->base) + size <= (store ? w->store_span : w->load_span)
+                    : a - w->base < (store ? w->store_span : w->load_span)) return w;
     w = &psp_mem_module_window;
-    if (a - w->base < (store ? w->store_span : w->load_span)) return w;
+    if (w->window64 ? (uint64_t)(a - w->base) + size <= (store ? w->store_span : w->load_span)
+                    : a - w->base < (store ? w->store_span : w->load_span)) return w;
     return NULL;
 }
 #endif
@@ -319,7 +343,7 @@ extern uint64_t psp_mem_count[2][3];
     static inline TYPE fn##_inline(uint32_t addr) {                                \
         PSP_MEM_AB_READ(fn, addr);                                                 \
         const uint32_t a = addr & PSP_ADDR_MASK;                                    \
-        const psp_mem_window *w = psp_mem_window_at(a, 0);                          \
+        const psp_mem_window *w = psp_mem_window_at(a, (uint32_t)sizeof(TYPE), 0);  \
         PSP_MEM_COUNT(0, w);                                                       \
         if (!w) return slow(addr);                                                  \
         TYPE v;                                                                    \
@@ -330,7 +354,7 @@ extern uint64_t psp_mem_count[2][3];
     static inline void fn##_inline(uint32_t addr, TYPE val) {                      \
         PSP_MEM_AB_WRITE(fn, addr, val);                                            \
         const uint32_t a = addr & PSP_ADDR_MASK;                                    \
-        const psp_mem_window *w = psp_mem_window_at(a, 1);                          \
+        const psp_mem_window *w = psp_mem_window_at(a, (uint32_t)sizeof(TYPE), 1);  \
         PSP_MEM_COUNT(1, w);                                                       \
         if (!w) { slow(addr, val); return; }                                        \
         const uint32_t off = a - w->base;                                           \
