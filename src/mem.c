@@ -309,6 +309,19 @@ void psp_mem_watch_write_value(uint32_t addr, uint32_t val) {
 }
 int psp_mem_watch_hits(void) { return g_whits; }
 
+/* Watch reads of one address: the twin question ("does anything read this
+ * word back, and who?") that dead-write hunting needs. Same contract as the
+ * write watch: while set, update_windows zeroes the load spans so every load
+ * takes the slow path and note_read_val sees it; the report budget and the
+ * arm flag are shared with the write watch. */
+static uint32_t g_rwatch;
+static int g_rhits;
+void psp_mem_watch_read(uint32_t addr) {
+    g_rwatch = addr; g_rhits = 0;
+    update_windows();
+}
+int psp_mem_watch_read_hits(void) { return g_rhits; }
+
 /* Armed by default. The report budget is 32 hits, and a word that is cleared
  * at mission start and rewritten every frame spends all 32 on the clears --
  * the write that matters, minutes later, is never seen. The sceCtrl HLE
@@ -350,6 +363,26 @@ static void note_write_val(uint32_t addr, uint32_t width, uint32_t val) {
          * that is the memcpy: the registers hold the wrapper's return address,
          * the wrapper's own is on the guest stack, and the function that
          * actually decided the value is two entries back. */
+        fprintf(stderr, "        entered before it: 0x%08X <- 0x%08X <- 0x%08X <- 0x%08X\n",
+                psp_trace_recent(1), psp_trace_recent(2),
+                psp_trace_recent(3), psp_trace_recent(4));
+    }
+}
+
+/* The read twin of note_write_val: same report shape, "from" is the reader. */
+static void note_read_val(uint32_t addr, uint32_t width, uint32_t val) {
+    if (!g_rwatch || addr + width <= g_rwatch || addr > g_rwatch) return;
+    if (!g_armed) return;
+    if (g_rhits++ < 32) {
+        union { uint32_t u; float f; } c; c.u = val;
+        fprintf(stderr, "read%u from 0x%08X = 0x%08X (%.4g) by fn 0x%08X\n"
+                        "        a0=%08X a1=%08X a2=%08X a3=%08X t0=%08X t1=%08X t2=%08X t3=%08X sp=%08X ra=%08X\n",
+                width * 8, addr, val, (double)c.f, psp_trace_last(),
+                psp_cpu.r[PSP_REG_A0], psp_cpu.r[PSP_REG_A1],
+                psp_cpu.r[PSP_REG_A2], psp_cpu.r[PSP_REG_A3],
+                psp_cpu.r[PSP_REG_T0], psp_cpu.r[PSP_REG_T1],
+                psp_cpu.r[PSP_REG_T2], psp_cpu.r[PSP_REG_T3],
+                psp_cpu.r[PSP_REG_SP], psp_cpu.r[PSP_REG_RA]);
         fprintf(stderr, "        entered before it: 0x%08X <- 0x%08X <- 0x%08X <- 0x%08X\n",
                 psp_trace_recent(1), psp_trace_recent(2),
                 psp_trace_recent(3), psp_trace_recent(4));
@@ -411,8 +444,8 @@ static void update_windows(void) {
                    : g_module_base > PSP_RAM_BASE ? g_module_base - PSP_RAM_BASE : 0;
     /* The windows hold the reduced spans (accessor_span); the observer
      * overlap in store_span still tests the true ones above. */
-    module->load_span = accessor_span(module_span);
-    ram->load_span = accessor_span(ram_span);
+    module->load_span = g_rwatch ? 0 : accessor_span(module_span);
+    ram->load_span = g_rwatch ? 0 : accessor_span(ram_span);
     module->store_span = store_span(module->base, module_span);
     ram->store_span = store_span(ram->base, ram_span);
 }
@@ -724,6 +757,8 @@ void *psp_mem_ptr(uint32_t addr, uint32_t size) {
     if (!p) { bad_access(addr, 0, (int)sizeof(TYPE)); return 0; }      \
     TYPE v;                                          \
     memcpy(&v, p, sizeof v);                         \
+    { uint32_t _v = 0; memcpy(&_v, &v, sizeof(TYPE) > 4 ? 4 : sizeof(TYPE)); \
+      note_read_val(addr, (uint32_t)sizeof(TYPE), _v); }                        \
     return v;
 
 MEM_NOINLINE uint8_t  psp_read8_slow (uint32_t addr) { READ_BODY(uint8_t)  }

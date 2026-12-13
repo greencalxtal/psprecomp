@@ -339,6 +339,17 @@ static void watch_memory(void) {
     }
 }
 
+/* PSPRECOMP_WATCHREAD=<hex>: the read twin (psp_mem_watch_read). Reports who
+ * loads one word; while set, every load takes the slow path, so it wants a
+ * short, aimed run (WATCHMEM_FROM / WATCHREAD_FROM holds the budget). */
+static void watch_read_memory(void) {
+    const char *v = getenv("PSPRECOMP_WATCHREAD");
+    if (!v || !*v) return;
+    const uint32_t a = (uint32_t)strtoul(v, NULL, 0);
+    psp_mem_watch_read(a);
+    printf("      watchread 0x%08X (needs a PSPRECOMP_TRACE build to name the reader)\n", a);
+}
+
 /* PSPRECOMP_REACHED=<hex>[,<hex>...] says, for each address, whether control
  * ever arrived there.
  *
@@ -1367,6 +1378,7 @@ int main(int argc, char **argv) {
     const char *reach_hi = getenv("PSPRECOMP_REACHED_HI");
     reached_init(m.load.lo, reach_hi ? (uint32_t)strtoul(reach_hi, NULL, 0) : m.load.hi);
     watch_memory();
+    watch_read_memory();
 
     if (start_runtime(&args, &settings, &m) != 0) return 1;
     /* --state-id: this build as save states know it (psprecomp/state.h), for

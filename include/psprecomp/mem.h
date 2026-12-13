@@ -157,6 +157,11 @@ void psp_mem_watch_write(uint32_t addr);
 /* As above, but only report writes of this exact value. */
 void psp_mem_watch_write_value(uint32_t addr, uint32_t val);
 int psp_mem_watch_hits(void);
+/* The read twin (C3, 13 December 2026): report loads of one address the same
+ * way. Shares the arm/budget machinery below; while set, every load takes the
+ * slow path so no read escapes, exactly as a write watch does for stores. */
+void psp_mem_watch_read(uint32_t addr);
+int psp_mem_watch_read_hits(void);
 /* Hold or release the watch's report budget. Armed by default; the sceCtrl HLE
  * disarms it at init when PSPRECOMP_WATCHMEM_FROM names a poll and re-arms it
  * there, so a word rewritten every frame from mission start does not spend all

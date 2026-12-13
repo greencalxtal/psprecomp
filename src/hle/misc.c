@@ -707,6 +707,7 @@ static uint32_t g_watch_from;
 
 static void parse_watch_from(void) {
     const char *v = getenv("PSPRECOMP_WATCHMEM_FROM");
+    if (!v || !*v) v = getenv("PSPRECOMP_WATCHREAD_FROM");
     if (!v || !*v) return;
     g_watch_from = (uint32_t)strtoul(v, NULL, 0);
     if (g_watch_from) {
