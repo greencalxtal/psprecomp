@@ -1151,6 +1151,30 @@ static void ge_fastloop_from_env(void) {
     if (e && *e) psp_ge_fastloop = *e != '0';
 }
 
+/* PSPRECOMP_GE_FASTLOOP2 (W14): the generation bumps of run_list_body as one
+ * flags-byte lookup (ge_cmd_flags_build), instead of note_xf_command +
+ * note_xs_command + note_push_command + matrix_data per changed word. Off by
+ * default: the old calls run, byte for byte as before. The Vita A/B
+ * (PW_LOOP2_AB) flips it through psp_ge_fastloop2_request, applied at the
+ * next list boundary like PSPRECOMP_GE_FASTLOOP's. */
+int psp_ge_fastloop2;
+static int g_ge_fastloop2_req = -1;      /* atomic: -1 none, 0 off, 1 on */
+
+void psp_ge_fastloop2_request(int on) {
+    __atomic_store_n(&g_ge_fastloop2_req, on ? 1 : 0, __ATOMIC_RELEASE);
+}
+static void ge_fastloop2_apply(void) {
+    int req = __atomic_load_n(&g_ge_fastloop2_req, __ATOMIC_ACQUIRE);
+    if (req < 0) return;
+    if (!__atomic_compare_exchange_n(&g_ge_fastloop2_req, &req, -1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    psp_ge_fastloop2 = req;
+}
+static void ge_fastloop2_from_env(void) {
+    const char *e = getenv("PSPRECOMP_GE_FASTLOOP2");
+    if (e && *e) psp_ge_fastloop2 = *e != '0';
+}
+
 /* Stop the walk at a command boundary until psp_ge_unhold. Holds nest. */
 void psp_ge_hold(void) {
     ge_enter();
@@ -1231,7 +1255,7 @@ void psp_ge_reset(void) {
 }
 
 static void ge_walker_from_env(void);
-void psp_ge_init(void) { psp_ge_reset(); ge_prof_init(); ge_walker_from_env(); ge_fastloop_from_env(); }
+void psp_ge_init(void) { psp_ge_reset(); ge_prof_init(); ge_walker_from_env(); ge_fastloop_from_env(); ge_fastloop2_from_env(); }
 
 /* The TSC's rate over the run so far, for the profile's milliseconds. */
 static double prof_cyc_per_ns(void) {
@@ -4167,8 +4191,70 @@ static void fan_centre(uint32_t type, uint32_t lead, void *batch, uint32_t n, vo
 static int matrix_data(uint32_t cmd) {
     return cmd == 0x3B || cmd == 0x3D || cmd == 0x3F || cmd == 0x2B || cmd == 0x41;
 }
+
+/* PSPRECOMP_GE_FASTLOOP2: the three classifications above and below, in one
+ * byte per command. Built once from the very same ranges and lists, so bit
+ * XF is note_xf_command's test, XS is note_xs_command's complement, TEX and
+ * PIXEL are note_push_command's GE_PUSH_TEX / GE_PUSH_PIXEL, and MATRIXDATA
+ * is matrix_data's list. The walk still applies no bit at all for a
+ * MATRIXDATA command whose word changed (set_register's matrix_element owns
+ * its bumps there), exactly as the old `!matrix_data(cmd)` gate did. */
+enum { GE_CMD_XF = 1, GE_CMD_XS = 2, GE_CMD_TEX = 4, GE_CMD_PIXEL = 8, GE_CMD_MATRIXDATA = 16 };
+static uint8_t g_ge_cmd_flags[256];
+static int g_ge_cmd_flags_built;
+static void ge_cmd_flags_build(void) {
+    for (int i = 0x18; i <= 0x1B; i++) g_ge_cmd_flags[i] |= GE_CMD_XF;
+    for (int i = 0x3A; i <= 0x3F; i++) g_ge_cmd_flags[i] |= GE_CMD_XF;
+    for (int i = 0x53; i <= 0x9A; i++) g_ge_cmd_flags[i] |= GE_CMD_XF;
+    for (int i = 0; i < 256; i++) g_ge_cmd_flags[i] |= GE_CMD_XS;
+    static const uint8_t xs_other[] = { 0x2A, 0x3A, 0x3C, 0x3E, 0x40,   /* a matrix's element number: no state */
+        0x00, 0x01, 0x02, 0x04, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0E, 0x0F, 0x10, 0x12, 0x13, 0x14,
+        0x1E, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x27, 0x28, 0x48, 0x49, 0x4A, 0x4B, 0x50,
+        0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCF, 0xD0, 0xD3, 0xD4, 0xD5,
+        0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE0, 0xE1, 0xE6, 0xE7, 0xE8, 0xE9 };
+    for (unsigned i = 0; i < sizeof xs_other; i++) g_ge_cmd_flags[xs_other[i]] &= (uint8_t)~GE_CMD_XS;
+    for (int i = 0xA0; i <= 0xBF; i++) g_ge_cmd_flags[i] &= (uint8_t)~GE_CMD_XS;
+    static const uint8_t tex[] = { 0x1E, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD0 };
+    static const uint8_t pixel[] = { 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x27, 0x28, 0x4C, 0x4D, 0x50,
+                                     0xCF, 0xD3, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF,
+                                     0xE0, 0xE1, 0xE6, 0xE7, 0xE8, 0xE9 };
+    for (unsigned i = 0; i < sizeof tex; i++) g_ge_cmd_flags[tex[i]] |= GE_CMD_TEX;
+    for (unsigned i = 0; i < sizeof pixel; i++) g_ge_cmd_flags[pixel[i]] |= GE_CMD_PIXEL;
+    for (int i = 0xA0; i <= 0xB1; i++) g_ge_cmd_flags[i] |= GE_CMD_TEX;
+    for (int i = 0xB8; i <= 0xBF; i++) g_ge_cmd_flags[i] |= GE_CMD_TEX;
+    for (int i = 0x42; i <= 0x47; i++) g_ge_cmd_flags[i] |= GE_CMD_PIXEL;
+    for (int i = 0xE2; i <= 0xE5; i++) g_ge_cmd_flags[i] |= GE_CMD_PIXEL;
+    static const uint8_t mdata[] = { 0x3B, 0x3D, 0x3F, 0x2B, 0x41 };
+    for (unsigned i = 0; i < sizeof mdata; i++) g_ge_cmd_flags[mdata[i]] |= GE_CMD_MATRIXDATA;
+    g_ge_cmd_flags_built = 1;
+}
+/* The fastloop2 form of the walk's three notes: one lookup, the bumps the
+ * bits name. Called only for a command whose word changed, as before. */
+static inline void note_command_fastloop2(uint32_t cmd) {
+    if (!g_ge_cmd_flags_built) ge_cmd_flags_build();
+    const uint8_t f = g_ge_cmd_flags[cmd];
+    if (f & GE_CMD_MATRIXDATA) return;
+    if (f & GE_CMD_XF) g_xf_gen++;
+    if (f & GE_CMD_XS) g_xs_gen++;
+    if (f & GE_CMD_TEX) g_tex_gen++;
+    if (f & GE_CMD_PIXEL) g_pix_gen++;
+}
 /* A matrix element written: the counters grow only if it changed (the bits). */
 static void matrix_element(float *at, float v) {
+    if (psp_ge_fastloop2) {
+        /* memcmp on a float's representation is a bitwise compare; copying
+         * both representations into uint32_t with memcpy and comparing those
+         * is the same compare (the same conversion on both sides, on any
+         * endianness), so -0.0 against 0.0 and differing NaN payloads differ
+         * here exactly as they do under __builtin_memcmp -- unlike a float
+         * ==, which is why this stays a bit compare and not one. v is
+         * compared as passed, the bits memcmp would have seen. */
+        uint32_t a, b;
+        memcpy(&a, at, sizeof a);
+        memcpy(&b, &v, sizeof b);
+        if (a != b) { *at = v; g_xf_gen++; g_xs_gen++; }
+        return;
+    }
     if (__builtin_memcmp(at, &v, sizeof v)) { *at = v; g_xf_gen++; g_xs_gen++; }
 }
 static void note_xs_command(uint32_t cmd) {
@@ -6273,6 +6359,7 @@ static ge_queue *g_ge_cur;
 static void run_list(ge_queue *q) {
     if (g_ge_walking || q->xpaused || q->hung) return;
     ge_fastloop_apply();
+    ge_fastloop2_apply();
     g_ge_walking = 1;
     g_ge_cur = q;
     g_ge_walk_holding = g_ge_holding;
@@ -6874,6 +6961,9 @@ static void run_list_body(ge_queue *q) {
      * the CPU interleaved. */
 
     list_span span = { NULL, NULL };
+    /* fastloop2 changes only at a list boundary (ge_fastloop2_apply in
+     * run_list, which wraps every call of this body), so read it once. */
+    const int fastloop2 = psp_ge_fastloop2;
     while (budget--) {
         ge_boundary();
         if (q->stall && q->list == q->stall) break;   /* caught up to the CPU */
@@ -6895,7 +6985,9 @@ static void run_list_body(ge_queue *q) {
          * data word goes to the next element, so set_register compares the element instead. */
         const uint32_t old_word = g_ge_cmd[cmd];
         g_ge_cmd[cmd] = word;
-        if (word != old_word && !matrix_data(cmd)) { note_xf_command(cmd); note_xs_command(cmd); note_push_command(cmd); }
+        if (fastloop2) {
+            if (word != old_word) note_command_fastloop2(cmd);
+        } else if (word != old_word && !matrix_data(cmd)) { note_xf_command(cmd); note_xs_command(cmd); note_push_command(cmd); }
         g_ge_t += GE_COMMAND_UNITS;
 
         switch (cmd) {
