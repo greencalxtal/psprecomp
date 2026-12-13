@@ -1153,11 +1153,14 @@ static void ge_fastloop_from_env(void) {
 
 /* PSPRECOMP_GE_FASTLOOP2 (W14): the generation bumps of run_list_body as one
  * flags-byte lookup (ge_cmd_flags_build), instead of note_xf_command +
- * note_xs_command + note_push_command + matrix_data per changed word. Off by
- * default: the old calls run, byte for byte as before. The Vita A/B
- * (PW_LOOP2_AB) flips it through psp_ge_fastloop2_request, applied at the
- * next list boundary like PSPRECOMP_GE_FASTLOOP's. */
-int psp_ge_fastloop2;
+ * note_xs_command + note_push_command + matrix_data per changed word. On by
+ * default since the paired console verdict (exp 0053 vs 0054, same binary:
+ * heavy segments -0.7..-1.0 ms a frame, past M3's floor; PC GE_CHECK 0
+ * different and photos identical with it on, W14 report). =0 runs the old
+ * calls, byte for byte as before. The Vita A/B (PW_LOOP2_AB) flips it
+ * through psp_ge_fastloop2_request, applied at the next list boundary like
+ * PSPRECOMP_GE_FASTLOOP's. */
+int psp_ge_fastloop2 = 1;
 static int g_ge_fastloop2_req = -1;      /* atomic: -1 none, 0 off, 1 on */
 
 void psp_ge_fastloop2_request(int on) {
