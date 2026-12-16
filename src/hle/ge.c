@@ -94,6 +94,16 @@ enum { PROF_DECODE, PROF_APPEND, PROF_PIXEL_STATE, PROF_LIST, PROF_TEXTURE, PROF
        PROF_PRELUDE, PROF_CPU_XFORM, PROF_THROUGH, PROF_AFTER, PROF_M_N };
 static uint64_t g_prof_m[PROF_M_N], g_prof_lists, g_prof_op[256], g_prof_opn[256];
 static uint64_t g_prof_draws[3], g_prof_cpu_why[5], g_prof_kept[8], g_prof_marks, g_prof_px_end;
+/* S3 step 1 (render_path_s3.md 9.6): commands by class (ge_cmd_class) and the
+ * outside bucket split. Counts are taken at any profile level; the three
+ * times only at profile 1 (a mark a command on the Vita at profile 2 is a
+ * clock call). Fetch is fetch_word+decode, stall the loop-top boundary and
+ * stall/event-room tests, dispatch the bookkeeping between fetch and the
+ * switch -- already inside the per-command times, so fetch+stall+residual
+ * is the outside bucket and dispatch is reported beside it. */
+enum { GE_CMD_STATE, GE_CMD_PRIM, GE_CMD_OTHER, GE_CMD_CLASS_N };
+static uint64_t g_ge_cmd_n[GE_CMD_CLASS_N];
+static uint64_t g_out_fetch, g_out_stall, g_out_dispatch;
 static uint64_t g_tex_skips, g_pix_skips;   /* draws whose push was kept; see push_texture_state */
 static uint64_t g_tex_pushes, g_pix_pushes; /* and those whose push was sent, with the profile on */
 static uint64_t g_texgen_src[4], g_texgen_q[3];  /* vertices by source (TEXPROJ), and by q: 1, 0, other */
@@ -1376,6 +1386,24 @@ static void dump_interpreter_profile(FILE *out) {
             total, (unsigned long long)g_prof_lists, dec, 100*dec/total, app, 100*app/total, st, 100*st/total,
             disp, 100*disp/total, rest, 100*rest/total);
     uint64_t opsum = 0; for (int i = 0; i < 256; i++) opsum += g_prof_op[i];
+    /* S3 step 1: the class counts, and outside split fetch/stall (dispatch is
+     * inside the per-command times above; residual is the wrapper and the
+     * loop tail -- the break iterations are counted in stall). */
+    const uint64_t nstate = g_ge_cmd_n[GE_CMD_STATE], nprim = g_ge_cmd_n[GE_CMD_PRIM], nother = g_ge_cmd_n[GE_CMD_OTHER];
+    if (g_prof_on == 1) {
+        const double outside = total - prof_ms((double)opsum, cyc_per_ns);
+        const double fetch = prof_ms((double)g_out_fetch, cyc_per_ns);
+        const double stall = prof_ms((double)g_out_stall, cyc_per_ns);
+        const double resid = outside > fetch + stall ? outside - fetch - stall : 0.0;
+        fprintf(out, "GE commands: state %llu, PRIM %llu, other %llu (total %llu); fetch %.1f ms, stall %.1f ms, dispatch %.1f ms (in per-command times), residual %.1f ms; outside %.1f ms\n",
+                (unsigned long long)nstate, (unsigned long long)nprim, (unsigned long long)nother,
+                (unsigned long long)(nstate + nprim + nother),
+                fetch, stall, prof_ms((double)g_out_dispatch, cyc_per_ns), resid, outside);
+    } else {
+        fprintf(out, "GE commands: state %llu, PRIM %llu, other %llu (total %llu); fetch/stall/dispatch times are profile 1 only\n",
+                (unsigned long long)nstate, (unsigned long long)nprim, (unsigned long long)nother,
+                (unsigned long long)(nstate + nprim + nother));
+    }
     fprintf(out, "    inside PRIM as well: texture push %.1f ms, transform-state fill %.1f ms, draw prelude %.1f ms; outside every command (fetch, stall test, dispatch): %.1f ms\n",
             prof_ms((double)g_prof_m[PROF_TEXTURE], cyc_per_ns), prof_ms((double)g_prof_m[PROF_XFORM_STATE], cyc_per_ns),
             prof_ms((double)g_prof_m[PROF_PRELUDE], cyc_per_ns), total - prof_ms((double)opsum, cyc_per_ns));
@@ -1412,6 +1440,7 @@ void psp_ge_check_report(FILE *out);
 void psp_ge_profile_reset(void) {
     memset(g_prof, 0, sizeof g_prof); memset(g_prof_m, 0, sizeof g_prof_m);
     memset(g_prof_op, 0, sizeof g_prof_op); memset(g_prof_opn, 0, sizeof g_prof_opn);
+    memset(g_ge_cmd_n, 0, sizeof g_ge_cmd_n); g_out_fetch = g_out_stall = g_out_dispatch = 0;
     memset(g_prof_draws, 0, sizeof g_prof_draws); memset(g_prof_cpu_why, 0, sizeof g_prof_cpu_why); memset(g_prof_kept, 0, sizeof g_prof_kept); g_prof_marks = 0;
     memset(g_texgen_src, 0, sizeof g_texgen_src); memset(g_texgen_q, 0, sizeof g_texgen_q);
     memset(g_skin_w, 0, sizeof g_skin_w);
@@ -7087,6 +7116,21 @@ static int run_signal(ge_queue *q, uint32_t arg, uint64_t t0) {
     return 0;
 }
 
+/* The class counted for one opcode: PRIM (and the draw-stream marker that
+ * stands for it), other (control flow, patches, bbox, finish/end/signal),
+ * state (everything else: the address commands and what set_register takes). */
+static inline int ge_cmd_class(uint32_t cmd) {
+    if (cmd == GE_PRIM || cmd == GE_DRAW_STREAM_MARKER) return GE_CMD_PRIM;
+    switch (cmd) {
+    case GE_NOP: case GE_BEZIER: case GE_SPLINE: case GE_BBOX:
+    case GE_JUMP: case GE_BJUMP: case GE_CALL: case GE_RET:
+    case GE_END: case GE_SIGNAL: case GE_FINISH:
+        return GE_CMD_OTHER;
+    default:
+        return GE_CMD_STATE;
+    }
+}
+
 static void run_list_body(ge_queue *q) {
     ge_note_thread();
     if (g_backend_stale) { g_backend_stale = 0; psp_ge_sync_backend(); }
@@ -7102,12 +7146,20 @@ static void run_list_body(ge_queue *q) {
      * run_list, which wraps every call of this body), so read it once. */
     const int fastloop2 = psp_ge_fastloop2;
     while (budget--) {
+        const uint64_t _o0 = g_prof_on == 1 ? ge_prof_now() : 0;
         ge_boundary();
-        if (q->stall && q->list == q->stall) break;   /* caught up to the CPU */
+        if (q->stall && q->list == q->stall) {   /* caught up to the CPU */
+            if (g_prof_on == 1) g_out_stall += ge_prof_now() - _o0;
+            break;
+        }
         /* A command adds at most two events; the walk goes on once the
          * timeline has made room (ge_advance). */
-        if (!q->replay && g_ev_n + 2 > GE_EVENTS) { g_ge_xfull = 1; break; }
+        if (!q->replay && g_ev_n + 2 > GE_EVENTS) {
+            if (g_prof_on == 1) g_out_stall += ge_prof_now() - _o0;
+            g_ge_xfull = 1; break;
+        }
 
+        const uint64_t _o1 = g_prof_on == 1 ? ge_prof_now() : 0;
         const uint32_t word = fetch_word(&span, q->list);
         uint32_t cmd  = word >> 24;
         uint32_t arg  = word & 0x00FFFFFF;
@@ -7115,9 +7167,11 @@ static void run_list_body(ge_queue *q) {
          * runs"). */
         if (cmd == GE_FINISH && g_ge_back > g_ge_t) g_ge_t = g_ge_back;
         const uint64_t _c0 = g_prof_on == 1 || cmd == GE_PRIM ? ge_prof_now() : 0;
+        if (g_prof_on == 1) { g_out_stall += _o1 - _o0; g_out_fetch += _c0 - _o1; }
         const uint64_t t0 = g_ge_t;
         q->list += 4;
         g_ge.commands++;
+        if (g_prof_on > 0) g_ge_cmd_n[ge_cmd_class(cmd)]++;
         /* A command sent again with the same word changes nothing: the counters stay. A matrix's
          * data word goes to the next element, so set_register compares the element instead. */
         const uint32_t old_word = g_ge_cmd[cmd];
@@ -7126,6 +7180,10 @@ static void run_list_body(ge_queue *q) {
             if (word != old_word) note_command_fastloop2(cmd);
         } else if (word != old_word && !matrix_data(cmd)) { note_xf_command(cmd); note_xs_command(cmd); note_push_command(cmd); }
         g_ge_t += GE_COMMAND_UNITS;
+
+        /* The dispatch segment (S3 step 1): fetch done at _c0, the handler
+         * starts at the switch; inside the per-command time below. */
+        if (g_prof_on == 1) g_out_dispatch += ge_prof_now() - _c0;
 
         switch (cmd) {
         case GE_NOP:
